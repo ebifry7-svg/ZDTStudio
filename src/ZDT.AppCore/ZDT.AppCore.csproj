@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The half of the app that does not depend on a UI framework: settings, device detection,
+    the row/view models the lists bind to, and the shell contracts. Plain net9.0 on purpose —
+    if it stops compiling here, something Windows-only crept in.
+
+    The namespace stays L12.App so the WPF project (and its XAML) sees exactly what it did
+    when these files lived next to it.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>L12.App</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\L12.Core\L12.Core.csproj" />
+    <ProjectReference Include="..\R24.Core\R24.Core.csproj" />
+  </ItemGroup>
+
+</Project>

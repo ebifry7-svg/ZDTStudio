@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>R24.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Shift-JIS (code page 932) support for R24 WAV filenames stored in PRJDATA.ZDT. -->
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="9.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Known-good factory templates. Only PRJDATA is project-specific; the aux files are
+         byte-identical across every sample project, so we bundle them verbatim. -->
+    <EmbeddedResource Include="Resources\PRJDATA.empty-template.ZDT" />
+    <EmbeddedResource Include="Resources\EFXDATA.template.ZDT" />
+    <EmbeddedResource Include="Resources\SMPLSEQ.template.ZDT" />
+    <EmbeddedResource Include="Resources\RHYTHM.template.SEQ" />
+    <EmbeddedResource Include="Resources\SYS.ZOOM.template.ZDT" />
+  </ItemGroup>
+
+</Project>

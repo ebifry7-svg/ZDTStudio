@@ -1,0 +1,151 @@
+========================================================================
+ ZDT Studio — 第三者ソフトウェアの表示 / Third-Party Notices
+========================================================================
+
+本ソフトウェアには、以下の第三者ソフトウェアが含まれています。
+The Software includes the following third-party components.
+
+
+------------------------------------------------------------------------
+1. .NET Runtime (.NET 9)
+   Copyright (c) .NET Foundation and Contributors
+   Microsoft Corporation
+------------------------------------------------------------------------
+
+ZDT Studio は自己完結型（self-contained）として配布されており、実行に
+必要な .NET ランタイムを同梱しています。単体で動作するため、別途 .NET を
+インストールする必要はありません。
+
+ZDT Studio is published as a self-contained application and bundles the
+.NET runtime required to run it. No separate .NET installation is needed.
+
+  ライセンス / Licence:
+    Microsoft .NET Library License
+    https://dotnet.microsoft.com/en-us/dotnet_library_license.htm
+
+  ソースコード / Source:
+    https://github.com/dotnet/runtime  (MIT License)
+
+同梱されたランタイムは、ZDT Studio の一部としてのみ提供されます。単体で
+取り出して再配布することはできません。
+
+The bundled runtime is provided only as part of ZDT Studio and may not be
+extracted and redistributed on its own.
+
+
+------------------------------------------------------------------------
+2. System.Text.Encoding.CodePages 9.0.0
+   Copyright (c) .NET Foundation and Contributors
+------------------------------------------------------------------------
+
+Shift-JIS（コードページ932）でファイル名を読み書きするために使用して
+います。 / Used to read and write filenames in Shift-JIS (code page 932).
+
+  ライセンス / Licence: MIT License
+  https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
+
+  MIT License
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to
+  the following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+------------------------------------------------------------------------
+3. SDL2 (Simple DirectMedia Layer) 2.x
+   Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
+------------------------------------------------------------------------
+
+WAV のプレビュー再生に使用しています。Windows / macOS / Linux で同じ
+コードから音を出すため、OS ごとの音声 API の違いを SDL2 が吸収します。
+ネイティブライブラリ（SDL2.dll など）を同梱しています。
+
+Used to play back the WAV preview. SDL2 hides the differences between each
+operating system's audio API, so one implementation serves them all. The
+native library (SDL2.dll and friends) is bundled.
+
+  ライセンス / Licence: zlib License
+  https://www.libsdl.org/license.php
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not
+     be misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source
+     distribution.
+
+
+------------------------------------------------------------------------
+4. SDL2-CS  (ppy.SDL2-CS 1.0.82)
+   Copyright (c) 2013-2021 Ethan Lee
+------------------------------------------------------------------------
+
+SDL2 を C# から呼び出すためのバインディングです。
+C# bindings for SDL2.
+
+  ライセンス / Licence: zlib License
+  https://github.com/ppy/SDL2-CS
+
+  同上の zlib ライセンス条項が適用されます。
+  The same zlib licence terms as above apply.
+
+
+========================================================================
+ 謝辞 / Acknowledgements
+========================================================================
+
+コードの流用はありませんが、LiveTrak L-12 のファイル形式を解読するうえで
+以下の成果を参考にしました。
+
+No code from these projects is included, but they were valuable references
+while working out the LiveTrak L-12 file format.
+
+  * sean-e/LivetrakPort  (The Unlicense — public domain)
+    https://github.com/sean-e/LivetrakPort
+    フィールドオフセットの主要な出典 / primary source of field offsets
+
+  * bananu7/livetrak-web
+    https://github.com/bananu7/livetrak-web
+    マーカー仕様の参考 / reference for the marker fields
+
+また、実機のプロジェクトデータをご提供いただいた皆さまに感謝します。
+ZOOM R24 の仕様の大半は、そのデータの差分から解読したものです。
+
+Thanks also to everyone who supplied project data from real hardware. Most
+of what is known about the ZOOM R24 format was worked out by diffing it.
+
+
+========================================================================
+ 商標 / Trademarks
+========================================================================
+
+ZOOM、LiveTrak、R24 は株式会社ズームの商標です。本ソフトウェアは同社とは
+関係のない非公式ツールです。
+
+ZOOM, LiveTrak and R24 are trademarks of ZOOM Corporation. This software is
+an unofficial tool with no connection to that company.

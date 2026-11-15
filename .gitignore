@@ -1,0 +1,10 @@
+[Bb]in/
+[Oo]bj/
+out/
+*.user
+*.suo
+.vs/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

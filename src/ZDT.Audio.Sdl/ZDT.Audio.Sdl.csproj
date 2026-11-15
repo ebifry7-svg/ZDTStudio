@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The cross-platform half of the audio preview. SDL2 is zlib-licensed, so unlike OpenAL Soft or
+    LibVLC (both LGPL) it raises nothing awkward against the single-file publish. ppy.SDL2-CS
+    carries native SDL2 for win-x64/x86, linux-x64/x86 and osx-x64; there is no osx-arm64 native
+    in the package, so an Apple Silicon build needs either Rosetta or a universal dylib of our own.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>L12.App</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ppy.SDL2-CS" Version="1.0.82" />
+    <ProjectReference Include="..\L12.Core\L12.Core.csproj" />
+    <ProjectReference Include="..\ZDT.AppCore\ZDT.AppCore.csproj" />
+  </ItemGroup>
+
+</Project>

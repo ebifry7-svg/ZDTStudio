@@ -1,0 +1,39 @@
+namespace L12.App;
+
+/// <summary>Implemented by the shell window; lets device views/VMs request navigation and remember recents.</summary>
+public interface IShellHost
+{
+    /// <summary>Switch to an (empty) device view for the chosen model.</summary>
+    void ShowDevice(DeviceKind kind);
+
+    /// <summary>Open a project folder, auto-switching to the matching device view.</summary>
+    void OpenProject(string folder);
+
+    /// <summary>Return to the home (launcher) screen.</summary>
+    void ShowHome();
+
+    /// <summary>
+    /// Ask about unsaved changes in the current view (save / discard / cancel) before its project is
+    /// replaced or left. False means "don't go ahead" — cancelled, or the save it started failed.
+    /// </summary>
+    bool ConfirmLeaveCurrent();
+
+    /// <summary>Record a successfully opened/saved project in the recent list.</summary>
+    void RememberRecent(string folder, DeviceKind device);
+}
+
+/// <summary>Implemented by each device view (L-12 / R24) so the shell can title it and close it safely.</summary>
+public interface IDeviceView
+{
+    /// <summary>Short label for the window title, e.g. "L-12" / "R24".</summary>
+    string DeviceLabel { get; }
+
+    bool IsBusy { get; }
+    bool HasUnsavedChanges();
+
+    /// <summary>Save; returns true if saved (or nothing to save), false if cancelled/failed.</summary>
+    System.Threading.Tasks.Task<bool> SaveAsync();
+
+    /// <summary>Load a project folder into this view.</summary>
+    void OpenProjectPath(string folder);
+}

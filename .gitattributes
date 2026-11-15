@@ -1,0 +1,11 @@
+# Keep byte-exact binaries safe from any line-ending / text normalization.
+*.ZDT   binary
+*.zdt   binary
+*.SEQ   binary
+*.seq   binary
+*.ico   binary
+*.wav   binary
+*.WAV   binary
+
+# Normalize text line endings in the repo (LF), check out native on Windows.
+* text=auto

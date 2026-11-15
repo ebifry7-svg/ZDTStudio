@@ -1,0 +1,25 @@
+<Window x:Class="L12.App.R24UnassignDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="割り当ての解除" Width="470" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{StaticResource Bg}" FontFamily="Segoe UI" FontSize="13">
+    <StackPanel Margin="18">
+        <TextBlock x:Name="HeadText" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock x:Name="FileText" Foreground="{StaticResource FgDim}" Margin="0,6,0,0"
+                   TextTrimming="CharacterEllipsis"/>
+
+        <TextBlock Margin="0,14,0,0" Foreground="{StaticResource FgDim}" FontSize="11" TextWrapping="Wrap"
+                   Text="解除してもWAVファイルはプロジェクト内に残り、テイクとして再び割り当てできます（R24本体と同じ動作です）。"/>
+
+        <CheckBox x:Name="DeleteBox" Margin="0,14,0,0" Foreground="{StaticResource Fg}"
+                  Content="解除と同時に実ファイルを削除する"/>
+        <TextBlock Margin="24,4,0,0" Foreground="{StaticResource Mute}" FontSize="11" TextWrapping="Wrap"
+                   Text="※ WAVを完全に削除し、テイク履歴からも取り除きます。元に戻せません（保存時に実行）。"/>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+            <Button x:Name="OkBtn" Content="解除" Width="90" Click="Ok_Click" Background="{StaticResource Accent}"/>
+            <Button Content="キャンセル" Width="90" Click="Cancel_Click"/>
+        </StackPanel>
+    </StackPanel>
+</Window>

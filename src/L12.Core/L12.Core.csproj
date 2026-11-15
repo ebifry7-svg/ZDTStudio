@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>L12.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Known-good empty L-12 project file, used as the base template when generating new projects. -->
+    <EmbeddedResource Include="Resources\PRJDATA.empty-template.ZDT" />
+  </ItemGroup>
+
+</Project>

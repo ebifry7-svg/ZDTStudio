@@ -1,0 +1,53 @@
+<Window x:Class="L12.App.R24BulkImportDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WAVの一括取り込み" Width="560" SizeToContent="Height" MaxHeight="720"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{StaticResource Bg}" FontFamily="Segoe UI" FontSize="13">
+    <StackPanel Margin="18">
+        <TextBlock x:Name="HeadText" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock Margin="0,6,0,0" Foreground="{StaticResource FgDim}" FontSize="11" TextWrapping="Wrap"
+                   Text="空いているトラックへ自動で割り当てます（フォルダをドロップした場合は、その直下のWAVが対象です）。実際の書き込みは「保存」を実行したときです。"/>
+
+        <Border Margin="0,12,0,0" Background="{StaticResource Panel}" CornerRadius="4" Padding="10">
+            <ScrollViewer MaxHeight="300" VerticalScrollBarVisibility="Auto">
+                <ItemsControl x:Name="PlanList">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="0,2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="86"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="{Binding Track}" FontWeight="SemiBold"/>
+                                <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding Detail}"/>
+                                <TextBlock Grid.Column="2" Text="{Binding Tag}" Foreground="{StaticResource Accent}"
+                                           FontSize="11" Margin="8,0,0,0"/>
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </Border>
+
+        <StackPanel x:Name="ClickSection" Margin="0,14,0,0" Visibility="Collapsed">
+            <CheckBox x:Name="ClickBox" Foreground="{StaticResource Fg}"/>
+            <StackPanel Orientation="Horizontal" Margin="22,6,0,0">
+                <TextBlock Text="割り当て先" VerticalAlignment="Center" Foreground="{StaticResource FgDim}"
+                           FontSize="12" Margin="0,0,8,0"/>
+                <ComboBox x:Name="ClickSlotBox" Width="130" SelectionChanged="ClickSlot_Changed"/>
+            </StackPanel>
+            <TextBlock x:Name="ClickNote" Margin="22,6,0,0" Foreground="{StaticResource Mute}"
+                       FontSize="11" TextWrapping="Wrap" Visibility="Collapsed"/>
+        </StackPanel>
+        <TextBlock x:Name="SkippedText" Margin="0,12,0,0" Foreground="{StaticResource Mute}" FontSize="11"
+                   TextWrapping="Wrap" Visibility="Collapsed"/>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+            <Button x:Name="OkBtn" Content="取り込み" Width="100" Click="Ok_Click" Background="{StaticResource Accent}"/>
+            <Button Content="キャンセル" Width="100" Click="Cancel_Click"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
