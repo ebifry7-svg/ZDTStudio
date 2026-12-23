@@ -40,4 +40,7 @@ public interface IDeviceView
 
     /// <summary>Drop the open project and its unsaved changes; nothing is written.</summary>
     void CloseProject();
+
+    /// <summary>Stop the WAV preview: once the view is left, nothing on screen could.</summary>
+    void StopPreview();
 }

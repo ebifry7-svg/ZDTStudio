@@ -28,6 +28,18 @@ public sealed class L12Track
     internal bool DeleteOnSave { get; set; }
 
     /// <summary>
+    /// The slot's own file and play state from before the user removed it or queued another file, so that
+    /// dropping the file back undoes that. Null when there is nothing to go back to.
+    /// </summary>
+    internal (WavInfo? Info, int State)? Before { get; set; }
+
+    /// <summary>
+    /// Set when the queued import is the file found under the slot's own name, which it will replace: that
+    /// file as it was when last read.
+    /// </summary>
+    internal (string Path, long Length, DateTime Written)? OwnFile { get; set; }
+
+    /// <summary>
     /// <see cref="ImportSource"/> is the copy a failed save staged in the project folder. It may be the
     /// only one left of that audio, so the retry works on it in place instead of staging another.
     /// </summary>
@@ -74,6 +86,7 @@ public sealed class L12Project
             throw new FileNotFoundException($"{ZdtName} not found in project folder.", zdtPath);
 
         var proj = new L12Project(folderPath, ZdtFile.Load(zdtPath));
+        proj._zdtOnDisk = proj.Zdt.ToBytes();
         foreach (var tr in proj._tracks)
         {
             string p = Path.Combine(folderPath, tr.FileName);
@@ -84,6 +97,71 @@ public sealed class L12Project
             }
         }
         return proj;
+    }
+
+    /// <summary>PRJDATA.ZDT as we last read or wrote it in <see cref="FolderPath"/>. Null until a new project is saved.</summary>
+    public byte[]? ZdtOnDisk => _zdtOnDisk;
+    private byte[]? _zdtOnDisk;
+
+    /// <summary>
+    /// Throws when the project is no longer in its folder (folder moved, card taken out or exchanged):
+    /// saving there would make a new project without its audio, and call that a success. PRJDATA.ZDT alone
+    /// missing is no reason to refuse: we hold its contents, and saving puts it back.
+    /// </summary>
+    public void RequireOnDisk()
+    {
+        if (_zdtOnDisk != null && !File.Exists(Path.Combine(FolderPath, ZdtName)) &&
+            !(Directory.Exists(FolderPath) && _tracks.All(t => t.ExistingPath == null || File.Exists(t.ExistingPath))))
+            throw new InvalidOperationException(
+                $"プロジェクトが元の場所に見つかりません。何も変更していません。\n{FolderPath}\n\n" +
+                "SDカードを抜いた場合は、同じカードを挿してからもう一度お試しください。\n" +
+                "フォルダを移動した場合は、移動先のプロジェクトを開き直してください。");
+        if (ChangedOnDisk(FolderPath, _zdtOnDisk) && !IsStillThisProject())
+            throw new InvalidOperationException(
+                $"同じ場所に、別のプロジェクトがあるようです。何も変更していません。\n{FolderPath}\n\n" +
+                "SDカードを差し替えた場合は、元のカードを挿してからもう一度お試しください。\n" +
+                "いま挿しているカードのプロジェクトを使うとき（本体で全トラックを録音し直したときも）は、開き直してください。");
+    }
+
+    /// <summary>
+    /// Whether the PRJDATA.ZDT found at our path, though not as we left it, still belongs to this project.
+    /// Another card can hold another project under the same name; there, no track is the WAV we know.
+    /// </summary>
+    private bool IsStillThisProject()
+    {
+        var known = _tracks.Where(t => t.ImportSource == null && t.ExistingPath != null && t.Info != null).ToList();
+        return known.Count == 0 || known.Any(t =>
+        {
+            try { return L12Wav.ReadInfo(t.ExistingPath!) == t.Info; }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or InvalidDataException or EndOfStreamException) { return false; }
+            catch { return true; } // in use: says nothing either way, and copying it fails by itself
+        });
+    }
+
+    /// <summary>Whether a PRJDATA.ZDT holds something other than what we last read or wrote there.</summary>
+    private static bool ChangedOnDisk(string folder, byte[]? expected)
+    {
+        string path = Path.Combine(folder, ZdtName);
+        return expected != null && File.Exists(path) && !File.ReadAllBytes(path).AsSpan().SequenceEqual(expected);
+    }
+
+    /// <summary>
+    /// Also throws when something else (usually the device) has written PRJDATA.ZDT since: we write the
+    /// whole file, so its recordings and mixer changes would be lost.
+    /// </summary>
+    private void RequireUnchangedOnDisk()
+    {
+        RequireOnDisk();
+        if (ChangedOnDisk(FolderPath, _zdtOnDisk))
+            throw new InvalidOperationException(
+                $"プロジェクトを開いたあとで、本体などによって {ZdtName} が書き換えられています。何も変更していません。\n{FolderPath}\n\n" +
+                "新しい内容を使うには、プロジェクトを開き直してください（この画面での未保存の変更は失われます）。\n" +
+                "この画面の内容を残すには、「名前を付けて保存」で別のプロジェクトにしてください。" +
+                (_unsavedMoves.Count == 0 ? "" :
+                    "\n\n未保存のトラックの入れ替えで、音声ファイルの名前はもう変わっています。\n" +
+                    "「名前を付けて保存」をするなら、名前を変える前にしてください。\n" +
+                    "開き直すなら、エクスプローラーで次の順に名前を変えると、入れ替え前に戻ります。\n" + Steps(UndoSwaps()) +
+                    "\n入れ替えのあとに本体で録音したトラックがあると、その録音の名前も変わります。先に中身を確かめてください。"));
     }
 
     private int[] PresentBitDepths =>
@@ -156,11 +234,22 @@ public sealed class L12Project
         var info = L12Wav.ReadInfo(wavPath);
         if (CheckFormat(tr, wavPath, info) is { } formatError) throw new InvalidOperationException(formatError);
 
-        // The slot's own file, still on disk (e.g. after 削除 was queued): take it back as it is.
-        if (PathEquals(wavPath, Path.Combine(FolderPath, tr.FileName)))
+        // The slot's own file, still on disk after 削除 or another import was queued: take the track back
+        // as it was, play state and all. Unless the file was written anew in the meantime.
+        bool ownFile = PathEquals(wavPath, Path.Combine(FolderPath, tr.FileName));
+        bool takeBack = ownFile && (tr.DeleteOnSave || (tr.ExistingPath != null && tr.ImportSource != null)) &&
+            tr.Before is { } b && b.Info == info;
+        // The track the slot already shows, dropped on it: nothing to import if the device wrote it. Anything
+        // else put there under the slot's name (a DAW export copied in) is an import like any other.
+        bool alreadyThere = ownFile && tr.ExistingPath != null && tr.ImportSource == null &&
+            info.DataOffset == L12Wav.ZoomDataOffset;
+        if (takeBack || alreadyThere)
         {
+            if (takeBack) Zdt.SetPlayState(slot, tr.Before!.Value.State); // a failed save may have changed it
+            else if (Zdt.GetPlayState(slot) == ZdtFile.StatusOff) Zdt.SetPlayState(slot, ZdtFile.StatusPlay);
             tr.ImportSource = null;
             tr.ImportIsStage = false;
+            tr.OwnFile = null;
             tr.ExistingPath = wavPath;
             tr.Info = info;
             tr.DeleteOnSave = false;
@@ -174,10 +263,25 @@ public sealed class L12Project
         // (docs/ZDT_R24_FORMAT.md). Rejecting a mismatch was our own invention, not the device's rule.
         // Sample rate is different — that one really must match, and is enforced above.
 
+        if (ownFile) tr.Before = null;
+        else RememberBefore(tr);
         tr.ImportSource = wavPath;
         tr.ImportIsStage = false;
+        tr.OwnFile = ownFile ? Stamp(wavPath) : null;
         tr.Info = info;
         HasPendingFileChanges = true;
+    }
+
+    /// <summary>Note what the slot holds, if that is a file of its own, before it is removed or replaced.</summary>
+    private void RememberBefore(L12Track tr)
+    {
+        if (tr.ExistingPath != null && tr.ImportSource == null) tr.Before = (tr.Info, Zdt.GetPlayState(tr.Slot));
+    }
+
+    private static (string Path, long Length, DateTime Written) Stamp(string path)
+    {
+        var file = new FileInfo(path);
+        return (path, file.Length, file.LastWriteTimeUtc);
     }
 
     /// <summary>Why this WAV cannot go on the slot, or null if it can.</summary>
@@ -210,6 +314,12 @@ public sealed class L12Project
         foreach (var tr in _tracks)
         {
             if (tr.ImportSource == null) continue;
+            if (tr.OwnFile is { } own && File.Exists(own.Path) && Stamp(own.Path) != own)
+            {
+                // Exported again since: that is the one to import, not what a failed save staged before it.
+                // The old stage stays in the folder and is reported on the next open.
+                (tr.ImportSource, tr.ImportIsStage, tr.OwnFile) = (own.Path, false, Stamp(own.Path));
+            }
             WavInfo info;
             try { info = L12Wav.ReadInfo(tr.ImportSource); }
             catch (Exception ex)
@@ -268,6 +378,7 @@ public sealed class L12Project
             throw new InvalidOperationException("モノとステレオのトラックは入れ替えできません（同じ種類同士のみ）。");
         if (ta.ImportSource != null || tb.ImportSource != null)
             throw new InvalidOperationException("取り込み予定のトラックがあります。先に保存してから入れ替えてください。");
+        RequireUnchangedOnDisk(); // the files move now, and the settings that go with them could not be saved
 
         string pa = Path.Combine(FolderPath, ta.FileName);
         string pb = Path.Combine(FolderPath, tb.FileName);
@@ -292,6 +403,9 @@ public sealed class L12Project
         else if (ea) moves.Add((pa, pb));
         else if (eb) moves.Add((pb, pa));
         MoveAll(moves);
+        _unsavedMoves.AddRange(moves);
+        foreach (var (from, to) in moves)
+            if (_importedSinceSwap.Remove(from)) _importedSinceSwap.Add(to);
 
         if (stashA != null && ta.DeleteOnSave) _stashes.Add(stashA);
         if (stashB != null && tb.DeleteOnSave) _stashes.Add(stashB);
@@ -323,6 +437,46 @@ public sealed class L12Project
     /// session whose changes were discarded holds audio whose removal was never confirmed.
     /// </summary>
     private readonly List<string> _stashes = new();
+
+    /// <summary>
+    /// Renames done by swaps whose mixer settings are not in PRJDATA.ZDT yet, in order. A save-as undoes
+    /// them, because it leaves the original's PRJDATA as it was.
+    /// </summary>
+    private readonly List<(string From, string To)> _unsavedMoves = new();
+
+    /// <summary>
+    /// Files written by a save that failed before it got to PRJDATA.ZDT, while there were unsaved moves.
+    /// They may sit under a name that undoing the moves needs.
+    /// </summary>
+    private readonly HashSet<string> _importedSinceSwap = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The renames that take the folder back to before the unsaved swaps.</summary>
+    private List<(string From, string To)> UndoSwaps()
+    {
+        // Played through on names only, to see when an import is in the way.
+        var steps = new List<(string From, string To)>();
+        var imported = new HashSet<string>(_importedSinceSwap.Where(File.Exists), StringComparer.OrdinalIgnoreCase);
+        void Step(string from, string to)
+        {
+            steps.Add((from, to));
+            if (imported.Remove(from)) imported.Add(to);
+        }
+        foreach (var (to, from) in _unsavedMoves.AsEnumerable().Reverse())
+        {
+            if (imported.Contains(to))
+            {
+                string aside = FreeStashName(to);
+                for (int n = 2; File.Exists(aside) || steps.Any(s => PathEquals(s.To, aside)); n++) aside = to + StashSuffix + n;
+                Step(to, aside);
+            }
+            Step(from, to);
+        }
+        return steps;
+    }
+
+    /// <summary>Renames as the user would do them, one per line.</summary>
+    private static string Steps(IEnumerable<(string From, string To)> moves) =>
+        string.Join("\n", moves.Select(m => $"{Path.GetFileName(m.From)} → {Path.GetFileName(m.To)}"));
 
     private static string FreeStashName(string path) => FreeName(path + StashSuffix);
 
@@ -380,9 +534,11 @@ public sealed class L12Project
     public void RemoveTrack(int slot)
     {
         var tr = _tracks[slot];
-        if (tr.ExistingPath != null) tr.DeleteOnSave = true;
+        RememberBefore(tr);
+        if (tr.ExistingPath != null || tr.OwnFile != null) tr.DeleteOnSave = true;
         tr.ImportSource = null;
         tr.ImportIsStage = false;
+        tr.OwnFile = null;
         tr.ExistingPath = null;
         tr.Info = null;
         HasPendingFileChanges = true;
@@ -396,6 +552,7 @@ public sealed class L12Project
     /// </summary>
     public SaveReport Save(IProgress<SaveProgress>? progress = null)
     {
+        RequireUnchangedOnDisk();
         RefreshImportSources();
         RefreshExistingTracks();
 
@@ -449,7 +606,9 @@ public sealed class L12Project
             report.Imported.Add(tr.FileName);
             tr.ImportSource = null;
             tr.ImportIsStage = false;
+            tr.OwnFile = null;
             tr.ExistingPath = dest;
+            if (_unsavedMoves.Count > 0) _importedSinceSwap.Add(dest);
             tr.Info = L12Wav.ReadInfo(dest);
             // Newly imported audio -> PLAY (not record-armed).
             Zdt.SetPlayState(tr.Slot, ZdtFile.StatusPlay);
@@ -486,7 +645,7 @@ public sealed class L12Project
         foreach (var tr in _tracks)
         {
             string dest = Path.Combine(FolderPath, tr.FileName);
-            if (tr.ImportSource != null && tr.ExistingPath == null && !tr.DeleteOnSave && File.Exists(dest))
+            if (tr.ImportSource != null && tr.ExistingPath == null && !tr.DeleteOnSave && tr.OwnFile == null && File.Exists(dest))
                 File.Move(dest, FreeStashName(dest));
         }
 
@@ -558,7 +717,9 @@ public sealed class L12Project
             Zdt.SampleRate = rateFlag.Value;
 
         Report("PRJDATA.ZDT を書き込み中…");
-        Zdt.Save(Path.Combine(FolderPath, ZdtName));
+        _zdtOnDisk = Zdt.Save(Path.Combine(FolderPath, ZdtName));
+        _unsavedMoves.Clear();
+        _importedSinceSwap.Clear();
         report.Zdt = true;
 
         // Deletions come last: until here a removed track's file may still have been the source of an
@@ -597,37 +758,56 @@ public sealed class L12Project
         {
             t.ExistingPath = Moved(t.ExistingPath);
             t.ImportSource = Moved(t.ImportSource);
+            if (t.OwnFile is { } own) t.OwnFile = own with { Path = Moved(own.Path)! };
         }
         for (int i = 0; i < _stashes.Count; i++) _stashes[i] = Moved(_stashes[i])!;
+        for (int i = 0; i < _unsavedMoves.Count; i++)
+            _unsavedMoves[i] = (Moved(_unsavedMoves[i].From)!, Moved(_unsavedMoves[i].To)!);
+        var imported = _importedSinceSwap.Select(p => Moved(p)!).ToList();
+        _importedSinceSwap.Clear();
+        _importedSinceSwap.UnionWith(imported);
     }
 
     /// <summary>
     /// Save the project to a NEW folder (rename / "save as"): writes the ZDT there and copies every
-    /// present track WAV into it (existing tracks are copied; imports/repads are materialised).
+    /// present track WAV into it (existing tracks are copied; imports/repads are materialised). The
+    /// original goes back to how it was last saved: swaps made since then are undone there.
     /// </summary>
     public SaveReport SaveAs(string newFolder, IProgress<SaveProgress>? progress = null)
     {
+        RequireOnDisk(); // a PRJDATA changed by the device is fine here: it is not written to
+
+        byte[]? zdtOnDisk = _zdtOnDisk;
+        var moves = _unsavedMoves.ToList();
+        var imported = _importedSinceSwap.ToList();
+        var undo = UndoSwaps();
+        _zdtOnDisk = null; // nothing of ours in the new folder yet
+
         // Save re-points every track at the new folder as it goes. If it fails partway, put the
         // project back where it was — otherwise the next plain Save would write into the half-made
         // folder while the UI still shows the old one.
         string oldFolder = FolderPath;
-        var before = _tracks.Select(t => (t.ExistingPath, t.ImportSource, t.ImportIsStage, t.Info, t.DeleteOnSave)).ToArray();
+        var before = _tracks.Select(t => (t.ExistingPath, t.ImportSource, t.ImportIsStage, t.Info, t.DeleteOnSave, t.OwnFile)).ToArray();
         bool pending = HasPendingFileChanges;
         bool created = !Directory.Exists(newFolder);
 
         FolderPath = newFolder;
+        SaveReport report;
         try
         {
-            var report = Save(progress);
-            _stashes.Clear(); // they stay in the old folder, which this save must not touch
-            return report;
+            report = Save(progress);
         }
         catch
         {
             FolderPath = oldFolder;
+            _zdtOnDisk = zdtOnDisk;
+            _unsavedMoves.Clear();
+            _unsavedMoves.AddRange(moves);
+            _importedSinceSwap.Clear();
+            _importedSinceSwap.UnionWith(imported);
             for (int i = 0; i < _tracks.Length; i++)
                 (_tracks[i].ExistingPath, _tracks[i].ImportSource, _tracks[i].ImportIsStage, _tracks[i].Info,
-                    _tracks[i].DeleteOnSave) = before[i];
+                    _tracks[i].DeleteOnSave, _tracks[i].OwnFile) = before[i];
             HasPendingFileChanges = pending;
             // The folder holds nothing but our own partial copies, and only when we made it ourselves.
             // Removing it lets the user retry under the same name.
@@ -635,6 +815,28 @@ public sealed class L12Project
                 try { Directory.Delete(newFolder, recursive: true); } catch { /* best effort */ }
             throw;
         }
+
+        _stashes.Clear(); // they belong to the old folder; the undo below puts them back as tracks
+        try
+        {
+            // A take recorded on the device since then is in the file names as they are now.
+            if (undo.Count > 0 && ChangedOnDisk(oldFolder, zdtOnDisk))
+                throw new InvalidOperationException("入れ替えのあとで、本体などによって書き換えられています。" +
+                    "そのあとで録音したトラックがあれば、名前を変える前に中身を確かめてください。");
+            MoveAll(undo);
+        }
+        catch (Exception ex)
+        {
+            // The copy is complete, so this is not a failed save. But the original's audio no longer
+            // matches its settings, and only the user can put that right now.
+            report.OriginalWarning =
+                "名前を付けて保存は完了しましたが、元のプロジェクトで行ったトラックの入れ替えを元に戻せませんでした。\n" +
+                $"元のプロジェクトは、音声とミキサー設定が食い違っています。\n{oldFolder}\n\n" +
+                "エクスプローラーで次の順にファイル名を変えると、元に戻ります。\n" +
+                Steps(undo) +
+                $"\n\n{ex.Message}";
+        }
+        return report;
     }
 
     // ---- helpers -----------------------------------------------------------
@@ -668,6 +870,9 @@ public sealed class SaveReport
     public List<string> Copied { get; } = new();
     public List<string> Removed { get; } = new();
     public bool Zdt { get; set; }
+
+    /// <summary>After a save-as: what is wrong with the project it was made from, for the user to read. Null if nothing.</summary>
+    public string? OriginalWarning { get; set; }
 
     public override string ToString()
     {

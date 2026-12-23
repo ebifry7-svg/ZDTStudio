@@ -188,7 +188,8 @@ public sealed class MainViewModel : ObservableObject
         else { _player.Play(); PreviewIsPlaying = true; }
     }
 
-    private void StopPreview()
+    /// <summary>Stop the preview, if any, and let go of its file. The shell calls this when the view is left.</summary>
+    public void StopPreview()
     {
         _player.Stop();
         PreviewIsPlaying = false;
@@ -349,6 +350,7 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             StopPreview();
+            _project.RequireOnDisk();
             if (Directory.Exists(_project.FolderPath))
                 Directory.Move(_project.FolderPath, newFolder);
             _project.RenameFolderTo(newFolder); // re-point the project AND each track's file path
@@ -416,7 +418,7 @@ public sealed class MainViewModel : ObservableObject
         {
             _project = L12Project.Load(folder);
             BindProject();
-            _savedZdt = _project.Zdt.ToBytes();
+            _savedZdt = _project.ZdtOnDisk;
             int present = Tracks.Count(t => t.IsPresent);
             Status = $"読み込みました: {present} トラック。";
             Shell?.RememberRecent(folder, DeviceKind.L12);
@@ -550,7 +552,7 @@ public sealed class MainViewModel : ObservableObject
             FolderPath = _project.FolderPath;
             foreach (var t in Tracks) t.Refresh();
             UpdateSampleRate();
-            _savedZdt = _project.Zdt.ToBytes();
+            _savedZdt = _project.ZdtOnDisk;
             Status = $"保存しました → {_project.FolderPath}  [{report}]";
             Shell?.RememberRecent(_project.FolderPath, DeviceKind.L12);
             return true;
@@ -600,9 +602,11 @@ public sealed class MainViewModel : ObservableObject
             FolderPath = _project.FolderPath;
             _bankWarnShown = true; // already handled above for this location
             foreach (var t in Tracks) t.Refresh();
-            _savedZdt = _project.Zdt.ToBytes();
+            _savedZdt = _project.ZdtOnDisk;
             Status = $"名前を付けて保存しました → {_project.FolderPath}  [{report}]";
             Shell?.RememberRecent(_project.FolderPath, DeviceKind.L12);
+            if (report.OriginalWarning != null)
+                _dlg.Show(report.OriginalWarning, "元のプロジェクトの確認", DialogKind.Warning);
         }
         catch (Exception ex)
         {

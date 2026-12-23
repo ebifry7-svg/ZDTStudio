@@ -107,6 +107,7 @@ public partial class ShellWindow : Window, IShellHost
     private bool LeaveCurrent()
     {
         if (!ConfirmLeaveCurrent()) return false;
+        _current?.StopPreview();
         if (_current != null && _current.HasUnsavedChanges()) _current.CloseProject(); // still unsaved = discarded
         return true;
     }
@@ -136,7 +137,8 @@ public partial class ShellWindow : Window, IShellHost
             frame.Continue = false;
         }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
         System.Windows.Threading.Dispatcher.PushFrame(frame);
-        return ok;
+        // The keyboard still reaches the mixer during a save: an edit that came too late for it is asked about.
+        return ok && ConfirmLeaveCurrent();
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -164,6 +166,8 @@ public partial class ShellWindow : Window, IShellHost
 
     private async System.Threading.Tasks.Task SaveThenCloseAsync(IDeviceView view)
     {
-        if (await view.SaveAsync()) { _forceClose = true; Close(); }
+        if (!await view.SaveAsync()) return;
+        _forceClose = !view.HasUnsavedChanges(); // edited while it was being saved: closing asks again
+        Close();
     }
 }

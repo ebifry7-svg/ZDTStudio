@@ -24,6 +24,7 @@ public partial class L12View : UserControl, IDeviceView
     public System.Threading.Tasks.Task<bool> SaveAsync() => _vm.SaveAsync();
     public void OpenProjectPath(string folder) => _vm.OpenPath(folder);
     public void CloseProject() => _vm.CloseProject();
+    public void StopPreview() => _vm.StopPreview();
 
     private void ProjectName_MouseDown(object sender, MouseButtonEventArgs e)
     {

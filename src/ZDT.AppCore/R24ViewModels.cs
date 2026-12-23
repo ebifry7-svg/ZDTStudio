@@ -596,6 +596,7 @@ public sealed class R24MainViewModel : ObservableObject
         try
         {
             StopPreview();
+            _project.RequireOnDisk();
             if (Directory.Exists(_project.FolderPath))
                 Directory.Move(_project.FolderPath, newFolder);
             _project.RenameFolderTo(newFolder); // re-point the project AND each track's AUDIO path
@@ -644,7 +645,7 @@ public sealed class R24MainViewModel : ObservableObject
             _project = R24Project.Load(folder);
             _isNewProject = false;
             BindProject();
-            _savedZdt = _project.Zdt.ToBytes();
+            _savedZdt = _project.ZdtOnDisk;
             int present = _rows.Count(r => r.IsPresent && !r.IsStereoRightHalf);
             var missing = _rows.Where(r => r.IsMissing).Select(r => r.Number).ToList();
             Status = $"読み込みました: {present} トラックに割り当てあり。" +
@@ -1045,7 +1046,7 @@ public sealed class R24MainViewModel : ObservableObject
 
             _isNewProject = false;
             RefreshAllRows();
-            _savedZdt = _project!.Zdt.ToBytes();
+            _savedZdt = _project!.ZdtOnDisk;
             Status = $"保存しました → {_project!.FolderPath}  [{report}]";
             Shell?.RememberRecent(_project.FolderPath, DeviceKind.R24);
             return true;
@@ -1161,7 +1162,8 @@ public sealed class R24MainViewModel : ObservableObject
         else { _player.Play(); PreviewIsPlaying = true; }
     }
 
-    private void StopPreview()
+    /// <summary>Stop the preview, if any, and let go of its file. The shell calls this when the view is left.</summary>
+    public void StopPreview()
     {
         _player.Stop();
         PreviewIsPlaying = false;

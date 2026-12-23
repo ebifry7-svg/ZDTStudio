@@ -165,6 +165,7 @@ public sealed class R24Project
             throw new FileNotFoundException($"{ZdtName} not found in project folder.", zdtPath);
 
         var proj = new R24Project(folderPath, R24ZdtFile.Load(zdtPath));
+        proj._zdtOnDisk = proj.Zdt.ToBytes();
         string audio = Path.Combine(folderPath, AudioDir);
         foreach (var tr in proj._tracks)
         {
@@ -181,6 +182,66 @@ public sealed class R24Project
         }
         proj.RecomputeStereoHalves();
         return proj;
+    }
+
+    /// <summary>PRJDATA.ZDT as we last read or wrote it in <see cref="FolderPath"/>. Null until a new project is saved.</summary>
+    public byte[]? ZdtOnDisk => _zdtOnDisk;
+    private byte[]? _zdtOnDisk;
+
+    /// <summary>
+    /// Throws when the project is no longer in its folder (folder moved, card taken out or exchanged):
+    /// saving there would make a new project without its audio, and call that a success. PRJDATA.ZDT alone
+    /// missing is no reason to refuse: we hold its contents, and saving puts it back.
+    /// </summary>
+    public void RequireOnDisk()
+    {
+        if (_zdtOnDisk != null && !File.Exists(Path.Combine(FolderPath, ZdtName)) &&
+            !(Directory.Exists(FolderPath) && _tracks.All(t => t.ExistingPath == null || File.Exists(t.ExistingPath))))
+            throw new InvalidOperationException(
+                $"プロジェクトが元の場所に見つかりません。何も変更していません。\n{FolderPath}\n\n" +
+                "SDカードを抜いた場合は、同じカードを挿してからもう一度お試しください。\n" +
+                "フォルダを移動した場合は、移動先のプロジェクトを開き直してください。");
+        if (ChangedOnDisk(FolderPath, _zdtOnDisk) && !IsStillThisProject())
+            throw new InvalidOperationException(
+                $"同じ場所に、別のプロジェクトがあるようです。何も変更していません。\n{FolderPath}\n\n" +
+                "SDカードを差し替えた場合は、元のカードを挿してからもう一度お試しください。\n" +
+                "いま挿しているカードのプロジェクトを使うとき（本体で全トラックを録音し直したときも）は、開き直してください。");
+    }
+
+    /// <summary>
+    /// Whether the PRJDATA.ZDT found at our path, though not as we left it, still belongs to this project.
+    /// Another card can hold another project under the same name; there, no track is the WAV we know.
+    /// </summary>
+    private bool IsStillThisProject()
+    {
+        var known = _tracks.Where(t => t.ImportSource == null && t.ExistingPath != null && t.Info != null).ToList();
+        return known.Count == 0 || known.Any(t =>
+        {
+            try { return R24Wav.ReadInfo(t.ExistingPath!) == t.Info; }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or InvalidDataException or EndOfStreamException) { return false; }
+            catch { return true; } // in use: says nothing either way, and copying it fails by itself
+        });
+    }
+
+    /// <summary>Whether a PRJDATA.ZDT holds something other than what we last read or wrote there.</summary>
+    private static bool ChangedOnDisk(string folder, byte[]? expected)
+    {
+        string path = Path.Combine(folder, ZdtName);
+        return expected != null && File.Exists(path) && !File.ReadAllBytes(path).AsSpan().SequenceEqual(expected);
+    }
+
+    /// <summary>
+    /// Also throws when something else (usually the device) has written PRJDATA.ZDT since: we write the
+    /// whole file, so its recordings and mixer changes would be lost.
+    /// </summary>
+    private void RequireUnchangedOnDisk()
+    {
+        RequireOnDisk();
+        if (ChangedOnDisk(FolderPath, _zdtOnDisk))
+            throw new InvalidOperationException(
+                $"プロジェクトを開いたあとで、本体などによって {ZdtName} が書き換えられています。何も変更していません。\n{FolderPath}\n\n" +
+                "新しい内容を使うには、プロジェクトを開き直してください（この画面での未保存の変更は失われます）。\n" +
+                "この画面の内容を残すには、「名前を付けて保存」で別のプロジェクトにしてください。");
     }
 
     // ---- Editing -----------------------------------------------------------
@@ -998,6 +1059,7 @@ public sealed class R24Project
 
     public R24SaveReport Save(IProgress<R24SaveProgress>? progress = null)
     {
+        RequireUnchangedOnDisk();
         RefreshImportSources();
         RefreshImportNames();
 
@@ -1111,7 +1173,7 @@ public sealed class R24Project
         }
 
         Report("PRJDATA.ZDT を書き込み中…");
-        Zdt.Save(Path.Combine(FolderPath, ZdtName));
+        _zdtOnDisk = Zdt.Save(Path.Combine(FolderPath, ZdtName));
         report.Zdt = true;
 
         WritePrjInfo(audio);
@@ -1175,6 +1237,10 @@ public sealed class R24Project
     /// </summary>
     public R24SaveReport SaveAs(string newFolder, IProgress<R24SaveProgress>? progress = null)
     {
+        RequireOnDisk(); // a PRJDATA changed by the device is fine here: it is not written to
+        byte[]? zdtOnDisk = _zdtOnDisk;
+        _zdtOnDisk = null; // nothing of ours in the new folder yet
+
         // Save re-points every track at the new folder as it goes. If it fails partway, put the project
         // back where it was: a retry then starts from the complete original, never from a half-made copy.
         string oldFolder = FolderPath;
@@ -1194,6 +1260,7 @@ public sealed class R24Project
         catch
         {
             FolderPath = oldFolder;
+            _zdtOnDisk = zdtOnDisk;
             for (int i = 0; i < _tracks.Length; i++)
                 (_tracks[i].ExistingPath, _tracks[i].ImportSource, _tracks[i].ImportTargetName, _tracks[i].Info,
                     _tracks[i].RecordedName) = before[i];

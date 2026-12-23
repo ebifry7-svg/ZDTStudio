@@ -9,3 +9,4 @@
 
 # Normalize text line endings in the repo (LF), check out native on Windows.
 * text=auto
+*.sh text eol=lf
