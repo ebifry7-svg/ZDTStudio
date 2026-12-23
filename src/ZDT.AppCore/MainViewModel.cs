@@ -211,6 +211,18 @@ public sealed class MainViewModel : ObservableObject
         return !_project.Zdt.ToBytes().AsSpan().SequenceEqual(_savedZdt);
     }
 
+    /// <summary>Close the project without saving: the user chose to discard its changes.</summary>
+    public void CloseProject()
+    {
+        _project = null;
+        _savedZdt = null;
+        BindProject();
+        SelectedChannel = null;
+        FolderPath = "(プロジェクト未選択)";
+        SampleRateText = "";
+        Status = "新規作成、またはプロジェクトフォルダを開いてください。";
+    }
+
     public RelayCommand NewCommand { get; }
     public RelayCommand OpenCommand { get; }
     public RelayCommand SaveCommand { get; }
@@ -235,16 +247,18 @@ public sealed class MainViewModel : ObservableObject
             if (p is not TrackRow r) return;
             if (r.Slot == PreviewSlot) TogglePreview();  // active track -> play/pause
             else StartPreview(r);                        // other track -> start
-        });
+        }, _ => !IsBusy);
         PreviewStopCommand = new RelayCommand(_ => StopPreview());
         InitPreview();
 
-        NewCommand = new RelayCommand(NewProject);
-        OpenCommand = new RelayCommand(OpenProject);
+        // While a save runs, the overlay stops the mouse but not the keyboard: a track changed under a
+        // running save would end up half in it.
+        NewCommand = new RelayCommand(NewProject, () => !IsBusy);
+        OpenCommand = new RelayCommand(OpenProject, () => !IsBusy);
         SaveCommand = new RelayCommand(async _ => await SaveAsync(), _ => _project != null && !IsBusy);
         SaveAsCommand = new RelayCommand(async _ => await SaveAsAsync(), _ => _project != null && !IsBusy);
-        ImportCommand = new RelayCommand(p => ImportTrack(ToSlot(p)));
-        RemoveCommand = new RelayCommand(p => RemoveTrack(ToSlot(p)));
+        ImportCommand = new RelayCommand(p => ImportTrack(ToSlot(p)), _ => !IsBusy);
+        RemoveCommand = new RelayCommand(p => RemoveTrack(ToSlot(p)), _ => !IsBusy);
         SelectMixCommand = new RelayCommand(p => { if (p is MixOption m) SelectMix(m.Mode); });
 
         foreach (var mode in ZdtFile.Mixes)
@@ -325,7 +339,8 @@ public sealed class MainViewModel : ObservableObject
         var parent = Directory.GetParent(_project.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (parent == null) return;
         string newFolder = Path.Combine(parent.FullName, newName);
-        if (Directory.Exists(newFolder))
+        // Only the case differs: the folder Windows finds under the new name is this project itself.
+        if (Directory.Exists(newFolder) && !string.Equals(newName, current, StringComparison.OrdinalIgnoreCase))
         {
             _dlg.Show($"同名のフォルダが既に存在します:\n{newFolder}", "変更できません", DialogKind.Warning);
             return;
@@ -339,7 +354,7 @@ public sealed class MainViewModel : ObservableObject
             _project.RenameFolderTo(newFolder); // re-point the project AND each track's file path
             FolderPath = newFolder;
             OnPropertyChanged(nameof(ProjectName));
-            Shell?.RememberRecent(newFolder, DeviceKind.L12);
+            Shell?.RememberRecent(newFolder, DeviceKind.L12, replaces: Path.Combine(parent.FullName, current));
             Status = $"プロジェクト名を変更しました: {newName}";
         }
         catch (Exception ex)
@@ -410,7 +425,19 @@ public sealed class MainViewModel : ObservableObject
         {
             _dlg.Show("このフォルダを L-12 プロジェクトとして開けませんでした。\n" +
                 "プロジェクトのフォルダを選んでいるか、ご確認ください。", "開けませんでした", DialogKind.Information);
+            return;
         }
+
+        // Audio no track shows is easy to lose for good, so say it is there and how to get it back.
+        IReadOnlyList<string> leftover;
+        try { leftover = L12Project.LeftoverAudio(folder); } catch { return; }
+        if (leftover.Count > 0)
+            _dlg.Show("このプロジェクトのフォルダに、どのトラックにも表示されない音声ファイルが残っています。\n" +
+                "削除予定のまま保存しなかったトラックか、途中で失敗した保存や入れ替えの音声です。\n\n" +
+                string.Join("\n", leftover) + "\n\n" +
+                "戻すには、エクスプローラーからトラックへドラッグして取り込んでください。\n" +
+                "不要なら、エクスプローラーで削除してください（このツールは削除しません）。",
+                "残っている音声ファイル", DialogKind.Information);
     }
 
     private void ImportTrack(int slot)
@@ -423,6 +450,7 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             _project.ImportTrack(slot, wav);
+            if (PreviewSlot == slot) StopPreview(); // it was playing the file this one replaces
             RefreshTrack(slot);
             UpdateSampleRate(); // bit depth may become known from the imported WAV
             Status = $"Track {ZdtFile.TrackLabels[slot]} に取り込み予定: {Path.GetFileName(wav)}（保存で確定）";
@@ -473,6 +501,7 @@ public sealed class MainViewModel : ObservableObject
         var tr = _project.TrackAt(slot);
         if (!tr.Present) return;
         if (!_dlg.Ask($"Track {tr.Label} を削除しますか？（保存時にファイルも削除されます）", "確認", DialogKind.Question)) return;
+        if (PreviewSlot == slot) StopPreview();
         _project.RemoveTrack(slot);
         RefreshTrack(slot);
         UpdateSampleRate(); // bit depth may revert to unknown/default when tracks change
@@ -627,10 +656,11 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>Drag-and-drop entry point from the view.</summary>
     public void DropFilesOnTrack(int slot, string[] files)
     {
-        if (_project == null || files.Length == 0) return;
+        if (_project == null || IsBusy || files.Length == 0) return;
         try
         {
             _project.ImportTrack(slot, files[0]);
+            if (PreviewSlot == slot) StopPreview();
             RefreshTrack(slot);
             UpdateSampleRate(); // bit depth may become known from the imported WAV
             Status = $"Track {ZdtFile.TrackLabels[slot]} に取り込み予定: {Path.GetFileName(files[0])}（保存で確定）";

@@ -66,4 +66,8 @@ public sealed record BulkImportRequest(R24BulkImportPlan Plan, Func<int?, R24Bul
 /// <param name="EnableClick">Whether the detected click file should be registered as the click track.</param>
 public sealed record BulkImportAnswer(R24BulkImportPlan Plan, bool EnableClick);
 
-public sealed record UnassignRequest(int TrackNumber, string FileName);
+/// <param name="NoFileNote">
+/// Null when the WAV can be deleted along with the assignment. Otherwise there is none to delete, so the
+/// choice is not offered and this says what the unassign does instead.
+/// </param>
+public sealed record UnassignRequest(int TrackNumber, string FileName, string? NoFileNote = null);

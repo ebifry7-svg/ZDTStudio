@@ -111,7 +111,7 @@ internal sealed class WpfDialogService : IDialogService
 
     public bool? AskUnassign(UnassignRequest r)
     {
-        var dlg = new R24UnassignDialog(r.TrackNumber, r.FileName) { Owner = Owner };
+        var dlg = new R24UnassignDialog(r.TrackNumber, r.FileName, r.NoFileNote) { Owner = Owner };
         return dlg.ShowDialog() == true ? dlg.DeleteFile : null;
     }
 }

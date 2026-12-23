@@ -19,6 +19,19 @@ public sealed class L12Track
     public WavInfo? Info { get; set; }
 
     public bool Present => ImportSource != null || ExistingPath != null;
+
+    /// <summary>
+    /// The user removed the file this slot held; Save deletes it if the slot is still empty then. An empty
+    /// slot without this may still have a file on disk, one put there after the project was opened, and
+    /// that one is not ours to delete.
+    /// </summary>
+    internal bool DeleteOnSave { get; set; }
+
+    /// <summary>
+    /// <see cref="ImportSource"/> is the copy a failed save staged in the project folder. It may be the
+    /// only one left of that audio, so the retry works on it in place instead of staging another.
+    /// </summary>
+    internal bool ImportIsStage { get; set; }
 }
 
 /// <summary>
@@ -141,21 +154,19 @@ public sealed class L12Project
     {
         var tr = _tracks[slot];
         var info = L12Wav.ReadInfo(wavPath);
+        if (CheckFormat(tr, wavPath, info) is { } formatError) throw new InvalidOperationException(formatError);
 
-        if (info.Channels != tr.Channels)
-            throw new InvalidOperationException(
-                $"トラック {tr.Label} は {tr.Channels}ch ですが、'{Path.GetFileName(wavPath)}' は {info.Channels}ch です。" +
-                (tr.Stereo ? "\n（9/10・11/12 はステレオ=2ch のWAVが必要です）" : "\n（1〜8 はモノ=1ch のWAVが必要です）"));
-
-        if (info.BitsPerSample is not (16 or 24))
-            throw new InvalidOperationException($"対応していないビット長です（{info.BitsPerSample}bit）。16 または 24 bit が必要です。");
-
-        // Sample rate must match the project's rate — we do not resample.
-        int projectRate = Zdt.SampleRateHz;
-        if (info.SampleRate != projectRate)
-            throw new InvalidOperationException(
-                $"サンプルレートが一致しません。\nプロジェクト = {Khz(projectRate)}、取り込むファイル = {Khz(info.SampleRate)}。\n" +
-                "サンプルレート変換は未対応です。プロジェクトの設定に合わせたWAVをご用意ください。");
+        // The slot's own file, still on disk (e.g. after 削除 was queued): take it back as it is.
+        if (PathEquals(wavPath, Path.Combine(FolderPath, tr.FileName)))
+        {
+            tr.ImportSource = null;
+            tr.ImportIsStage = false;
+            tr.ExistingPath = wavPath;
+            tr.Info = info;
+            tr.DeleteOnSave = false;
+            HasPendingFileChanges = true;
+            return;
+        }
 
         // Bit depth is deliberately NOT required to match the rest of the project. 16 and 24 bit may
         // sit side by side: the depth lives in each WAV's own fmt chunk, nothing in the ZDT records a
@@ -164,8 +175,81 @@ public sealed class L12Project
         // Sample rate is different — that one really must match, and is enforced above.
 
         tr.ImportSource = wavPath;
+        tr.ImportIsStage = false;
         tr.Info = info;
         HasPendingFileChanges = true;
+    }
+
+    /// <summary>Why this WAV cannot go on the slot, or null if it can.</summary>
+    private string? CheckFormat(L12Track tr, string wavPath, WavInfo info)
+    {
+        if (info.Channels != tr.Channels)
+            return $"トラック {tr.Label} は {tr.Channels}ch ですが、'{Path.GetFileName(wavPath)}' は {info.Channels}ch です。" +
+                   (tr.Stereo ? "\n（9/10・11/12 はステレオ=2ch のWAVが必要です）" : "\n（1〜8 はモノ=1ch のWAVが必要です）");
+
+        if (info.BitsPerSample is not (16 or 24))
+            return $"対応していないビット長です（{info.BitsPerSample}bit）。16 または 24 bit が必要です。";
+
+        // Sample rate must match the project's rate — we do not resample.
+        int projectRate = Zdt.SampleRateHz;
+        if (info.SampleRate != projectRate)
+            return $"サンプルレートが一致しません。\nプロジェクト = {Khz(projectRate)}、取り込むファイル = {Khz(info.SampleRate)}。\n" +
+                   "サンプルレート変換は未対応です。プロジェクトの設定に合わせたWAVをご用意ください。";
+
+        if (info.FrameCount == 0) return $"'{Path.GetFileName(wavPath)}' には音声データがありません。";
+        return null;
+    }
+
+    /// <summary>
+    /// Read the queued sources again: one exported anew since it was queued has another length or format,
+    /// and writing it by the old header would cut it short or fill it up with silence. Throws when a
+    /// source is gone or no longer fits its slot, so Save calls this before it writes anything.
+    /// </summary>
+    private void RefreshImportSources()
+    {
+        foreach (var tr in _tracks)
+        {
+            if (tr.ImportSource == null) continue;
+            WavInfo info;
+            try { info = L12Wav.ReadInfo(tr.ImportSource); }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    $"トラック {tr.Label} に取り込む WAV を読めません。何も保存していません。\n{tr.ImportSource}\n\n{ex.Message}", ex);
+            }
+            if (info == tr.Info) continue;
+            if (CheckFormat(tr, tr.ImportSource, info) is { } error)
+                throw new InvalidOperationException(
+                    $"トラック {tr.Label} に取り込む WAV が、取り込み予定にしたあとで変わっています。何も保存していません。\n{tr.ImportSource}\n\n{error}");
+            tr.Info = info;
+        }
+    }
+
+    /// <summary>
+    /// The same for the tracks already in the folder: one rewritten since the project was opened (edited in
+    /// a DAW) would otherwise be padded by its old length, which cuts off what was added to it.
+    /// </summary>
+    private void RefreshExistingTracks()
+    {
+        foreach (var tr in _tracks)
+        {
+            if (tr.ImportSource != null || tr.ExistingPath == null || tr.Info is not { } old) continue;
+            WavInfo info;
+            try { info = L12Wav.ReadInfo(tr.ExistingPath); }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
+            {
+                tr.Info = null; // no longer a WAV we can parse: carried as it is, like one that never was
+                continue;
+            }
+            catch { continue; } // gone or in use: a save that has to read it fails on that
+
+            if (info == old) continue;
+            if ((info.Channels, info.SampleRate, info.BitsPerSample) != (old.Channels, old.SampleRate, old.BitsPerSample) &&
+                CheckFormat(tr, tr.ExistingPath, info) is { } error)
+                throw new InvalidOperationException(
+                    $"トラック {tr.Label} の {tr.FileName} が、プロジェクトを開いたあとで変わっています。何も保存していません。\n\n{error}");
+            tr.Info = info;
+        }
     }
 
     private static string Khz(int hz) => $"{hz / 1000.0:0.#}kHz";
@@ -189,20 +273,37 @@ public sealed class L12Project
         string pb = Path.Combine(FolderPath, tb.FileName);
 
         // A slot that is logically empty (e.g. a pending removal) may still have its WAV on disk,
-        // because deletions are deferred to Save. Move that stale file aside to a ".BAK" so a swap/move
-        // onto the freed slot doesn't "revive" the removed track — yet no audio is actually destroyed
-        // until Save (preserving the "nothing is deleted until you save" safety). Save clears *.BAK.
-        if (!ta.Present && File.Exists(pa)) StashToBak(pa);
-        if (!tb.Present && File.Exists(pb)) StashToBak(pb);
+        // because deletions are deferred to Save. Move that stale file aside so a swap/move onto the
+        // freed slot doesn't "revive" the removed track — yet no audio is actually destroyed until
+        // Save, which deletes the stashes made in this session (and only those). A file the user did not
+        // remove (it appeared after the project was opened) is moved aside too, but never deleted.
+        string? stashA = !ta.Present && File.Exists(pa) ? FreeStashName(pa) : null;
+        string? stashB = !tb.Present && File.Exists(pb) ? FreeStashName(pb) : null;
+        bool ea = stashA == null && File.Exists(pa), eb = stashB == null && File.Exists(pb);
 
-        bool ea = File.Exists(pa), eb = File.Exists(pb);
+        var moves = new List<(string From, string To)>();
+        if (stashA != null) moves.Add((pa, stashA));
+        if (stashB != null) moves.Add((pb, stashB));
         if (ea && eb)
         {
-            string tmp = pa + ".swap";
-            File.Move(pa, tmp); File.Move(pb, pa); File.Move(tmp, pb);
+            string tmp = FreeName(pa + ".swap");
+            moves.AddRange(new[] { (pa, tmp), (pb, pa), (tmp, pb) });
         }
-        else if (ea) File.Move(pa, pb);
-        else if (eb) File.Move(pb, pa);
+        else if (ea) moves.Add((pa, pb));
+        else if (eb) moves.Add((pb, pa));
+        MoveAll(moves);
+
+        if (stashA != null && ta.DeleteOnSave) _stashes.Add(stashA);
+        if (stashB != null && tb.DeleteOnSave) _stashes.Add(stashB);
+        ta.DeleteOnSave = tb.DeleteOnSave = false; // the removed file is no longer under the slot's name
+
+        // An import queued on a third track may read from one of the files that just moved.
+        foreach (var t in _tracks)
+        {
+            if (t.ImportSource == null) continue;
+            if (PathEquals(t.ImportSource, pa)) t.ImportSource = stashA ?? pb;
+            else if (PathEquals(t.ImportSource, pb)) t.ImportSource = stashB ?? pa;
+        }
 
         Zdt.SwapChannels(a, b);
 
@@ -211,15 +312,60 @@ public sealed class L12Project
         HasPendingFileChanges = true;
     }
 
-    /// <summary>Suffix for a track file stashed aside by a swap; deleted for real on the next Save.</summary>
-    public const string BakSuffix = ".BAK";
+    /// <summary>
+    /// Suffix for a removed track's file stashed aside by a swap. Not ".BAK" (used up to 1.1.2): the
+    /// 1.1.1 CLI used ".bak" for its pre-edit originals, and Windows cannot tell the two apart.
+    /// </summary>
+    public const string StashSuffix = ".removed";
 
-    private static void StashToBak(string path)
+    /// <summary>
+    /// Stashes made since this project was opened. Only these are deleted by Save: one left behind by a
+    /// session whose changes were discarded holds audio whose removal was never confirmed.
+    /// </summary>
+    private readonly List<string> _stashes = new();
+
+    private static string FreeStashName(string path) => FreeName(path + StashSuffix);
+
+    private static string FreeName(string path)
     {
-        string bak = path + BakSuffix;
-        if (File.Exists(bak)) File.Delete(bak); // an older stash for this slot is already trash
-        File.Move(path, bak);
+        string name = path;
+        for (int n = 2; File.Exists(name); n++) name = path + n;
+        return name;
     }
+
+    /// <summary>Do every rename, or none: when one fails, the ones already done are undone.</summary>
+    private static void MoveAll(IReadOnlyList<(string From, string To)> moves)
+    {
+        int done = 0;
+        try
+        {
+            for (; done < moves.Count; done++) File.Move(moves[done].From, moves[done].To);
+        }
+        catch (Exception ex)
+        {
+            for (int i = done - 1; i >= 0; i--)
+                try { File.Move(moves[i].To, moves[i].From); }
+                catch
+                {
+                    throw new IOException("入れ替えに失敗し、元に戻すこともできませんでした。\n" +
+                        $"音声は次の名前で残っています: {Path.GetFileName(moves[i].To)}", ex);
+                }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Track audio in a project folder that no track shows: a stash whose session was never saved, an
+    /// import staged by a save that failed, or what an interrupted swap left (versions up to 1.1.2).
+    /// File names only.
+    /// </summary>
+    public static IReadOnlyList<string> LeftoverAudio(string folderPath) =>
+        Directory.EnumerateFiles(folderPath, "TRACK*")
+            .Select(p => Path.GetFileName(p)!)
+            .Where(n => System.Text.RegularExpressions.Regex.IsMatch(n, @"\.WAV\.(removed|import|swap|BAK)\d*$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     private static void RefreshFromDisk(L12Track tr, string path)
     {
@@ -234,7 +380,9 @@ public sealed class L12Project
     public void RemoveTrack(int slot)
     {
         var tr = _tracks[slot];
+        if (tr.ExistingPath != null) tr.DeleteOnSave = true;
         tr.ImportSource = null;
+        tr.ImportIsStage = false;
         tr.ExistingPath = null;
         tr.Info = null;
         HasPendingFileChanges = true;
@@ -248,6 +396,9 @@ public sealed class L12Project
     /// </summary>
     public SaveReport Save(IProgress<SaveProgress>? progress = null)
     {
+        RefreshImportSources();
+        RefreshExistingTracks();
+
         // Settle the sample-rate flag BEFORE anything is written, so a rate we cannot express fails
         // with the folder untouched (it used to throw after the track files had been written/deleted).
         // The flag is only rewritten when it disagrees with the audio; a project whose flag already
@@ -257,16 +408,20 @@ public sealed class L12Project
             first.SampleRate != Zdt.SampleRateHz)
             rateFlag = SampleRateToFlag(first.SampleRate);
 
-        Directory.CreateDirectory(FolderPath);
-
-        // Purge any files stashed aside by earlier swaps (the deferred deletion finally happens here).
-        foreach (var bak in Directory.EnumerateFiles(FolderPath, "*" + BakSuffix))
-            try { File.Delete(bak); } catch { /* best effort */ }
-        var report = new SaveReport();
-
         // Determine the common length: all tracks padded to the longest present track.
         long targetFrames = _tracks.Where(t => t.Present && t.Info != null).Select(t => t.Info!.FrameCount)
             .DefaultIfEmpty(0).Max();
+
+        // Same reason as the rate above: a track that cannot reach that length must fail here, not
+        // after the others have already been padded.
+        foreach (var t in _tracks)
+            if (t.Present && t.Info != null && (t.ImportSource != null || t.Info.FrameCount < targetFrames) &&
+                !L12Wav.Fits(targetFrames * t.Info.BytesPerFrame))
+                throw new InvalidOperationException(
+                    $"トラック {t.Label} が長すぎて保存できません（WAV は1ファイル4GBまでです）。");
+
+        Directory.CreateDirectory(FolderPath);
+        var report = new SaveReport();
 
         // Total bytes to be written, for progress weighting (only tracks that get (re)written count).
         long grandTotal = 0;
@@ -282,14 +437,73 @@ public sealed class L12Project
         void Report(string stage) => progress?.Report(new SaveProgress(stage, grandTotal == 0 ? 1.0 : (double)written / grandTotal));
         Report("準備中…");
 
+        void WriteImport(L12Track tr, string to)
+        {
+            // import (with tail silence padding to the common length)
+            Report($"書き込み中: {tr.FileName}");
+            L12Wav.WriteTrack(tr.ImportSource!, to, tr.Info!, targetFrames,
+                n => { written += n; Report($"書き込み中: {tr.FileName}"); });
+        }
+        void FinishImport(L12Track tr, string dest)
+        {
+            report.Imported.Add(tr.FileName);
+            tr.ImportSource = null;
+            tr.ImportIsStage = false;
+            tr.ExistingPath = dest;
+            tr.Info = L12Wav.ReadInfo(dest);
+            // Newly imported audio -> PLAY (not record-armed).
+            Zdt.SetPlayState(tr.Slot, ZdtFile.StatusPlay);
+        }
+
+        // An import whose source is a file of this very project has to be read before any track file
+        // is replaced, or it would pick up the new audio of the slot it reads from.
+        var staged = new List<(L12Track Track, string Stage, string Dest)>();
+        try
+        {
+            foreach (var tr in _tracks)
+            {
+                if (tr.ImportSource == null || !IsInFolder(tr.ImportSource, FolderPath)) continue;
+                string dest = Path.Combine(FolderPath, tr.FileName);
+                // A free name: an earlier session may have left audio under ".import" (see LeftoverAudio).
+                string stage = tr.ImportIsStage ? tr.ImportSource : FreeName(dest + ".import");
+                staged.Add((tr, stage, dest));
+                WriteImport(tr, stage);
+            }
+        }
+        catch
+        {
+            foreach (var s in staged)
+                if (!s.Track.ImportIsStage)
+                    try { File.Delete(s.Stage); } catch { /* best effort */ }
+            throw;
+        }
+        // From here the staged copy is the import: if a rename fails, a retry must not go back to a
+        // source that another rename has already replaced.
+        foreach (var s in staged) (s.Track.ImportSource, s.Track.ImportIsStage) = (s.Stage, true);
+
+        // A file under the slot's name that was not there when the project was opened: keep it aside
+        // rather than write over it (the next open reports it, see LeftoverAudio).
+        foreach (var tr in _tracks)
+        {
+            string dest = Path.Combine(FolderPath, tr.FileName);
+            if (tr.ImportSource != null && tr.ExistingPath == null && !tr.DeleteOnSave && File.Exists(dest))
+                File.Move(dest, FreeStashName(dest));
+        }
+
+        foreach (var s in staged)
+        {
+            File.Move(s.Stage, s.Dest, overwrite: true);
+            FinishImport(s.Track, s.Dest);
+        }
+
         foreach (var tr in _tracks)
         {
             string dest = Path.Combine(FolderPath, tr.FileName);
 
             if (!tr.Present)
             {
-                if (File.Exists(dest)) { File.Delete(dest); report.Removed.Add(tr.FileName); }
-                Zdt.SetPlayState(tr.Slot, ZdtFile.StatusOff); // 0 = off (no track)
+                // 0 = off (no track); its file goes last. A file we were not told to delete stays, state and all.
+                if (tr.DeleteOnSave || !File.Exists(dest)) Zdt.SetPlayState(tr.Slot, ZdtFile.StatusOff);
                 continue;
             }
 
@@ -314,33 +528,15 @@ public sealed class L12Project
 
             if (isNewImport)
             {
-                // import (with tail silence padding to the common length)
-                Report($"書き込み中: {tr.FileName}");
-                L12Wav.WriteTrack(tr.ImportSource!, dest, info, targetFrames,
-                    n => { written += n; Report($"書き込み中: {tr.FileName}"); });
-                report.Imported.Add(tr.FileName);
-                tr.ImportSource = null;
-                tr.Info = L12Wav.ReadInfo(dest);
-                // Newly imported audio -> PLAY (not record-armed).
-                Zdt.SetPlayState(tr.Slot, ZdtFile.StatusPlay);
+                WriteImport(tr, dest);
+                FinishImport(tr, dest);
             }
             else if (tr.ExistingPath != null && info.FrameCount < targetFrames)
             {
                 // existing track shorter than the new common length -> re-pad into dest
                 Report($"調整中: {tr.FileName}");
-                if (atDest)
-                {
-                    string tmp = dest + ".tmp";
-                    L12Wav.WriteTrack(tr.ExistingPath, tmp, info, targetFrames,
-                        n => { written += n; Report($"調整中: {tr.FileName}"); });
-                    File.Delete(dest);
-                    File.Move(tmp, dest);
-                }
-                else
-                {
-                    L12Wav.WriteTrack(tr.ExistingPath, dest, info, targetFrames,
-                        n => { written += n; Report($"調整中: {tr.FileName}"); });
-                }
+                L12Wav.WriteTrack(tr.ExistingPath, dest, info, targetFrames,
+                    n => { written += n; Report($"調整中: {tr.FileName}"); });
                 report.Repadded.Add(tr.FileName);
                 tr.Info = L12Wav.ReadInfo(dest);
             }
@@ -364,25 +560,45 @@ public sealed class L12Project
         Report("PRJDATA.ZDT を書き込み中…");
         Zdt.Save(Path.Combine(FolderPath, ZdtName));
         report.Zdt = true;
+
+        // Deletions come last: until here a removed track's file may still have been the source of an
+        // import, and nothing is lost if any step above fails.
+        foreach (var tr in _tracks)
+        {
+            string dest = Path.Combine(FolderPath, tr.FileName);
+            if (!tr.Present && tr.DeleteOnSave && File.Exists(dest))
+            {
+                File.Delete(dest);
+                report.Removed.Add(tr.FileName);
+            }
+            tr.DeleteOnSave = false;
+        }
+        foreach (var stash in _stashes.Where(s => IsInFolder(s, FolderPath)).ToList())
+            try { File.Delete(stash); _stashes.Remove(stash); } catch { /* best effort */ }
+
         HasPendingFileChanges = false;
         progress?.Report(new SaveProgress("完了", 1.0));
         return report;
     }
 
-    /// <summary>Point this project at a different folder (used by "save as" / new project).</summary>
-    public void SetFolder(string folderPath) => FolderPath = folderPath;
-
     /// <summary>
     /// After the caller has renamed/moved the project folder on disk, re-point the project and every
-    /// present track's file path at the new location (fixed slot filenames), so a later Save doesn't
-    /// try to read from the now-gone old path. Pending imports (external sources) are unaffected.
+    /// path inside it at the new location, so a later Save doesn't try to read from the now-gone old
+    /// one. That includes a queued import whose source is a file of this project.
     /// </summary>
     public void RenameFolderTo(string newFolder)
     {
-        SetFolder(newFolder);
+        string old = FolderPath;
+        string? Moved(string? path) =>
+            path != null && IsInFolder(path, old) ? Path.Combine(newFolder, Path.GetFileName(path)) : path;
+
+        FolderPath = newFolder;
         foreach (var t in _tracks)
-            if (t.ExistingPath != null)
-                t.ExistingPath = Path.Combine(newFolder, t.FileName);
+        {
+            t.ExistingPath = Moved(t.ExistingPath);
+            t.ImportSource = Moved(t.ImportSource);
+        }
+        for (int i = 0; i < _stashes.Count; i++) _stashes[i] = Moved(_stashes[i])!;
     }
 
     /// <summary>
@@ -395,20 +611,23 @@ public sealed class L12Project
         // project back where it was — otherwise the next plain Save would write into the half-made
         // folder while the UI still shows the old one.
         string oldFolder = FolderPath;
-        var before = _tracks.Select(t => (t.ExistingPath, t.ImportSource, t.Info)).ToArray();
+        var before = _tracks.Select(t => (t.ExistingPath, t.ImportSource, t.ImportIsStage, t.Info, t.DeleteOnSave)).ToArray();
         bool pending = HasPendingFileChanges;
         bool created = !Directory.Exists(newFolder);
 
-        SetFolder(newFolder);
+        FolderPath = newFolder;
         try
         {
-            return Save(progress);
+            var report = Save(progress);
+            _stashes.Clear(); // they stay in the old folder, which this save must not touch
+            return report;
         }
         catch
         {
             FolderPath = oldFolder;
             for (int i = 0; i < _tracks.Length; i++)
-                (_tracks[i].ExistingPath, _tracks[i].ImportSource, _tracks[i].Info) = before[i];
+                (_tracks[i].ExistingPath, _tracks[i].ImportSource, _tracks[i].ImportIsStage, _tracks[i].Info,
+                    _tracks[i].DeleteOnSave) = before[i];
             HasPendingFileChanges = pending;
             // The folder holds nothing but our own partial copies, and only when we made it ourselves.
             // Removing it lets the user retry under the same name.
@@ -419,6 +638,10 @@ public sealed class L12Project
     }
 
     // ---- helpers -----------------------------------------------------------
+
+    private static bool IsInFolder(string path, string folder) =>
+        Path.GetDirectoryName(Path.GetFullPath(path)) is { } dir &&
+        PathEquals(dir, Path.TrimEndingDirectorySeparator(folder));
 
     private static bool PathEquals(string a, string b) =>
         string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);

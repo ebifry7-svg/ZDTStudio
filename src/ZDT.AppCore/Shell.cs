@@ -19,7 +19,8 @@ public interface IShellHost
     bool ConfirmLeaveCurrent();
 
     /// <summary>Record a successfully opened/saved project in the recent list.</summary>
-    void RememberRecent(string folder, DeviceKind device);
+    /// <param name="replaces">The folder's previous path after a rename; its entry is dropped.</param>
+    void RememberRecent(string folder, DeviceKind device, string? replaces = null);
 }
 
 /// <summary>Implemented by each device view (L-12 / R24) so the shell can title it and close it safely.</summary>
@@ -36,4 +37,7 @@ public interface IDeviceView
 
     /// <summary>Load a project folder into this view.</summary>
     void OpenProjectPath(string folder);
+
+    /// <summary>Drop the open project and its unsaved changes; nothing is written.</summary>
+    void CloseProject();
 }

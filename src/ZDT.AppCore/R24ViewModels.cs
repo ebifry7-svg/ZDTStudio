@@ -54,9 +54,12 @@ public sealed class R24TrackRow : ObservableObject
 
     public bool IsPresent => _t.Present;
     public bool CanImport => !IsDisabled;
-    public bool CanRemove => _t.Present && !IsDisabled;
+    public bool CanRemove => _t.IsAssigned && !IsDisabled;
 
-    public string StatusGlyph => _t.IsLoop ? "∞" : _t.IsStereoRightHalf ? "↳" : (_t.Present ? "●" : "○");
+    /// <summary>A WAV is assigned but AUDIO\ does not hold it. Saving keeps the assignment.</summary>
+    public bool IsMissing => _t.IsMissing;
+
+    public string StatusGlyph => _t.IsLoop ? "∞" : _t.IsStereoRightHalf ? "↳" : _t.Present ? "●" : _t.IsMissing ? "!" : "○";
 
     /// <summary>Explains a locked row; null when the row's content is editable.</summary>
     public string? LockedReason => _t.IsLoop
@@ -73,6 +76,7 @@ public sealed class R24TrackRow : ObservableObject
         {
             if (_t.IsStereoRightHalf) return $"Stereo {_t.Number - 1}/{_t.Number} (R)";
             string kind = _t.Present ? (_t.IsStereo ? "Stereo" : "Mono")
+                                     : _t.IsMissing ? "Missing"
                                      : _t.IsOddNumber ? "Empty (Mono/Stereo)" : "Empty (Mono)";
             return _t.IsLoop ? $"{kind} · LOOP" : kind;
         }
@@ -84,7 +88,7 @@ public sealed class R24TrackRow : ObservableObject
         {
             var i = _t.Info;
             if (_t.IsStereoRightHalf) return "";
-            if (i == null) return _t.Present ? "(不明な形式)" : "—";
+            if (i == null) return _t.Present ? "(不明な形式)" : _t.IsMissing ? "WAVが見つかりません（割り当ては残ります）" : "—";
             return $"{i.SampleRate / 1000.0:0.0}kHz / {i.BitsPerSample}bit / {i.Channels}ch";
         }
     }
@@ -137,8 +141,8 @@ public sealed class R24TrackRow : ObservableObject
             : $"取り込み元: {_t.ImportSource}";
 
     // ---- preview ----
-    /// <summary>Local WAV to preview (existing track file, or the pending import source).</summary>
-    public string? PreviewPath => _t.ExistingPath ?? _t.ImportSource;
+    /// <summary>Local WAV to preview: what the slot will hold, so a queued import wins over the current file.</summary>
+    public string? PreviewPath => _t.ImportSource ?? _t.ExistingPath;
     public bool CanPreview => !_t.IsStereoRightHalf && PreviewPath != null;
 
     /// <summary>Track length from the WAV header (0 if unknown). Lets the seek bar get its range immediately.</summary>
@@ -161,6 +165,7 @@ public sealed class R24TrackRow : ObservableObject
         OnPropertyChanged(nameof(LockedReason));
         OnPropertyChanged(nameof(NameToolTip));
         OnPropertyChanged(nameof(IsPresent));
+        OnPropertyChanged(nameof(IsMissing));
         OnPropertyChanged(nameof(CanImport));
         OnPropertyChanged(nameof(CanRemove));
         OnPropertyChanged(nameof(StatusGlyph));
@@ -292,13 +297,13 @@ public sealed class R24MainViewModel : ObservableObject
         OpenCommand = new RelayCommand(_ => OpenProject(), _ => !IsBusy);
         SaveCommand = new RelayCommand(async _ => await SaveAsync(), _ => HasProject && !IsBusy);
         SaveAsCommand = new RelayCommand(async _ => await SaveAsAsync(), _ => HasProject && !IsBusy);
-        ImportCommand = new RelayCommand(p => ImportTrack(p as R24TrackRow));
-        RemoveCommand = new RelayCommand(p => RemoveTrack(p as R24TrackRow));
+        ImportCommand = new RelayCommand(p => ImportTrack(p as R24TrackRow), _ => !IsBusy); // the busy overlay does not stop the keyboard
+        RemoveCommand = new RelayCommand(p => RemoveTrack(p as R24TrackRow), _ => !IsBusy);
         PreviewCommand = new RelayCommand(p =>
         {
             if (p is not R24TrackRow r || !r.CanPreview) return;
             if (r.Index == PreviewSlot) TogglePreview(); else StartPreview(r);
-        });
+        }, _ => !IsBusy);
         PreviewStopCommand = new RelayCommand(_ => StopPreview());
         ClickAssignCommand = new RelayCommand(p => AssignClick(p as R24TrackRow));
         InitPreview();
@@ -338,18 +343,16 @@ public sealed class R24MainViewModel : ObservableObject
             return;
         }
 
-        // Confirm only when moving the click off a track that currently holds audio (a real, active
+        // Confirm only when moving the click off a track that has a WAV assigned (a real, active
         // assignment). A default/empty designation (e.g. fresh project pointing at empty 23/24) just moves.
         int curIdx = ClickTrackIndexIfActive();
-        if (curIdx >= 0 && Row(curIdx) is { } cur)
+        if (curIdx >= 0 && Row(curIdx) is { } cur && (cur.IsPresent || cur.IsMissing))
         {
             if (!_dlg.Ask($"クリックは現在 TRACK {TrackLabel(cur)} に割り当てられています。\nTRACK {TrackLabel(row)} に変更しますか？", "クリックの変更", DialogKind.Question))
                 return;
         }
 
-        zdt.ClickTrackValue = row.IsStereo
-            ? R24ZdtFile.ClickValueForPair(row.Number)
-            : R24ZdtFile.ClickValueForMono(row.Number);
+        _project.PointClickAt(row.Index);
         // Keep an already-active project mode; otherwise restore the loaded one, else the default.
         if (!zdt.ClickModeIsActive)
             zdt.ClickMode = _loadedClickMode ?? R24ZdtFile.ClickModeDefault;
@@ -392,6 +395,25 @@ public sealed class R24MainViewModel : ObservableObject
         RefreshClickMarks();
     }
 
+    /// <summary>
+    /// A WAV has just landed on the empty track the click points at, so the R24 would play it as the
+    /// metronome. Offer to release the click; keeping it makes the WAV the click on purpose. A file
+    /// named like a click is taken to be meant for it.
+    /// </summary>
+    /// <param name="wasEmpty"><see cref="R24Project.HasEmptyClickSlot"/> from before the slot was filled.</param>
+    private void AskAboutClickSlot(int index, bool wasEmpty)
+    {
+        if (!wasEmpty || !_project!.IsOnClickSlot(index) || Row(index) is not { } row) return;
+        if (!R24Project.LooksLikeClick(row.RecordedName) &&
+            _dlg.Ask($"TRACK {TrackLabel(row)} は、このプロジェクトでクリック用に指定されているトラックです。\n" +
+                $"このままでは '{row.RecordedName}' がクリックの音として鳴ります。\n\n" +
+                "クリックの指定を解除しますか？\n（「いいえ」= このWAVをクリックとして使う）", "クリック用のトラック", DialogKind.Question))
+            _project.ReleaseClick();
+        else
+            _project.PointClickAt(index);
+        RefreshClickMarks();
+    }
+
     private static string TrackLabel(R24TrackRow r) => r.IsStereo ? $"{r.Number}/{r.Number + 1}" : r.Number.ToString();
 
     /// <summary>0-based index the click is currently (actively) routed to, or -1 (mode inactive / decode fails).</summary>
@@ -399,7 +421,7 @@ public sealed class R24MainViewModel : ObservableObject
         _project != null && _project.Zdt.ClickModeIsActive ? _project.Zdt.ClickTrackIndex : -1;
 
     /// <summary>
-    /// Mark the click row: active mode (0x26F0 ∈ {1,3}) AND the 0x26FC-designated track actually holds
+    /// Mark the click row: active mode (0x26F0 ∈ {1,2,3}) AND the 0x26FC-designated track actually holds
     /// a WAV. This finally recognises PLAY&amp;REC (mode 1) projects, and won't badge an empty default slot.
     /// </summary>
     private void RefreshClickMarks()
@@ -433,6 +455,19 @@ public sealed class R24MainViewModel : ObservableObject
         if (_project.HasPendingFileChanges) return true;
         if (_savedZdt == null) return true; // brand-new project not yet saved
         return !_project.Zdt.ToBytes().AsSpan().SequenceEqual(_savedZdt);
+    }
+
+    /// <summary>Close the project without saving: the user chose to discard its changes.</summary>
+    public void CloseProject()
+    {
+        StopPreview();
+        _project = null;
+        _savedZdt = null;
+        BindProject();
+        FolderPath = "";
+        ProjectName = "";
+        OnPropertyChanged(nameof(IsProtected));
+        Status = "R24プロジェクトを開く / 新規作成してください。";
     }
 
     /// <summary>Project protect (PRJDATA 0x30). Prevents overwrite/erase on the R24.</summary>
@@ -551,7 +586,8 @@ public sealed class R24MainViewModel : ObservableObject
         var parent = Directory.GetParent(_project.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (parent == null) return;
         string newFolder = Path.Combine(parent.FullName, newName);
-        if (Directory.Exists(newFolder))
+        // Only the case differs: the folder Windows finds under the new name is this project itself.
+        if (Directory.Exists(newFolder) && !string.Equals(newName, current, StringComparison.OrdinalIgnoreCase))
         {
             _dlg.Show($"同名のフォルダが既に存在します:\n{newFolder}", "変更できません", DialogKind.Warning);
             return;
@@ -566,7 +602,7 @@ public sealed class R24MainViewModel : ObservableObject
             FolderPath = newFolder;
             ProjectName = newName;
             FixCardPointerAfterRename(parent, current, newName);
-            Shell?.RememberRecent(newFolder, DeviceKind.R24);
+            Shell?.RememberRecent(newFolder, DeviceKind.R24, replaces: Path.Combine(parent.FullName, current));
             Status = $"プロジェクト名を変更しました: {newName}";
         }
         catch (Exception ex)
@@ -610,7 +646,9 @@ public sealed class R24MainViewModel : ObservableObject
             BindProject();
             _savedZdt = _project.Zdt.ToBytes();
             int present = _rows.Count(r => r.IsPresent && !r.IsStereoRightHalf);
-            Status = $"読み込みました: {present} トラックに割り当てあり。";
+            var missing = _rows.Where(r => r.IsMissing).Select(r => r.Number).ToList();
+            Status = $"読み込みました: {present} トラックに割り当てあり。" +
+                     (missing.Count > 0 ? $"（WAVが見つからないトラック: {string.Join(", ", missing)}）" : "");
             Shell?.RememberRecent(folder, DeviceKind.R24);
         }
         catch (Exception)
@@ -682,10 +720,11 @@ public sealed class R24MainViewModel : ObservableObject
 
     private void TryImport(int index, string wavPath)
     {
+        bool clickSlotEmpty = _project!.HasEmptyClickSlot;
         try
         {
             string saved = _project!.ImportTrack(index, wavPath);
-            RefreshAllRows(); // a stereo import flips the partner row's state too
+            AfterImport(index, clickSlotEmpty);
             Status = $"TRACK {index + 1:D2} に取り込み予定: {saved}（保存で確定）";
         }
         catch (R24InvalidWavNameException ex)
@@ -698,7 +737,7 @@ public sealed class R24MainViewModel : ObservableObject
             try
             {
                 string saved = _project!.ImportTrack(index, wavPath, chosen);
-                RefreshAllRows();
+                AfterImport(index, clickSlotEmpty);
                 Status = $"TRACK {index + 1:D2} に取り込み予定: {saved}（改名・保存で確定）";
             }
             catch (Exception inner)
@@ -712,9 +751,16 @@ public sealed class R24MainViewModel : ObservableObject
         }
     }
 
+    private void AfterImport(int index, bool clickSlotWasEmpty)
+    {
+        if (PreviewSlot == index) StopPreview(); // it was playing the file this one replaces
+        RefreshAllRows();                        // a stereo import flips the partner row's state too
+        AskAboutClickSlot(index, clickSlotWasEmpty);
+    }
+
     public void DropFilesOnTrack(int index, string[] files)
     {
-        if (_project == null || files.Length == 0) return;
+        if (_project == null || IsBusy || files.Length == 0) return;
         var row = Row(index);
         if (row == null || !row.CanImport) return;
         TryImport(index, files[0]);
@@ -726,7 +772,7 @@ public sealed class R24MainViewModel : ObservableObject
     /// </summary>
     public void DropFilesBulk(string[] files)
     {
-        if (_project == null || files.Length == 0) return;
+        if (_project == null || IsBusy || files.Length == 0) return;
 
         var plan = _project.PlanBulkImport(files);
         if (!plan.CanApply)
@@ -734,6 +780,9 @@ public sealed class R24MainViewModel : ObservableObject
             string why = plan.Errors.Count > 0
                 ? string.Join("\n", plan.Errors.Take(8)) + (plan.Errors.Count > 8 ? $"\n… 他 {plan.Errors.Count - 8} 件" : "")
                 : "取り込めるWAVファイルがありません。";
+            if (plan.Skipped.Count > 0)
+                why += "\n\n対象外:\n" + string.Join("\n", plan.Skipped.Take(8)) +
+                       (plan.Skipped.Count > 8 ? $"\n… 他 {plan.Skipped.Count - 8} 件" : "");
             _dlg.Show($"一括取り込みを中止しました。\n\n{why}", "一括取り込み", DialogKind.Information);
             return;
         }
@@ -743,13 +792,17 @@ public sealed class R24MainViewModel : ObservableObject
         // else 23/24 — and leave the checkbox off when a click is already set, so a drop can't move
         // one the user placed. Changing the dropdown re-plans, so read the plan back from the dialog.
         bool clickIsStereo = plan.Click?.IsStereo ?? false;
+        // Build the plan the dialog opens with for that same slot, so what it lists is what its
+        // dropdown says. (If the other files don't fit that way, the first plan stands.)
+        if (plan.Click != null && _project.PlanBulkImport(files, _project.SuggestedClickSlot(clickIsStereo)) is { CanApply: true } suggested)
+            plan = suggested;
         int? existingClickTrack = _project.Zdt.ClickTrackIndex >= 0 && _project.Zdt.ClickModeIsActive
             ? _project.Zdt.ClickTrackIndex + 1
             : null;
         var answer = _dlg.AskBulkImport(new BulkImportRequest(plan,
             slot => _project.PlanBulkImport(files, slot),
             _project.FreeSlotsFor(clickIsStereo),
-            _project.SuggestedClickSlot(clickIsStereo),
+            plan.Click?.TrackIndex,
             existingClickTrack));
         if (answer == null) return;
 
@@ -757,6 +810,7 @@ public sealed class R24MainViewModel : ObservableObject
         if (!plan.CanApply) return;
 
         StopPreview();
+        bool clickSlotEmpty = _project.HasEmptyClickSlot;
         _project.ApplyBulkImport(plan);
 
         bool clickFaderRaised = false;
@@ -764,9 +818,7 @@ public sealed class R24MainViewModel : ObservableObject
         if (answer.EnableClick && plan.Click is { } click)
         {
             var zdt = _project.Zdt;
-            zdt.ClickTrackValue = click.IsStereo
-                ? R24ZdtFile.ClickValueForPair(click.TrackNumber)
-                : R24ZdtFile.ClickValueForMono(click.TrackNumber);
+            _project.PointClickAt(click.TrackIndex);
             if (!zdt.ClickModeIsActive) zdt.ClickMode = _loadedClickMode ?? R24ZdtFile.ClickModeDefault;
 
             // The click's volume is multiplied by the track fader, so a slot left below unity would
@@ -787,7 +839,8 @@ public sealed class R24MainViewModel : ObservableObject
         }
 
         RefreshAllRows();
-        RefreshClickMarks();
+        if (plan.Items.FirstOrDefault(i => !i.IsClick && _project.IsOnClickSlot(i.TrackIndex)) is { } onClick)
+            AskAboutClickSlot(onClick.TrackIndex, clickSlotEmpty);
         int renamed = plan.Items.Count(i => i.Renamed);
         Status = $"{plan.Items.Count} 個のWAVを取り込み予定にしました" +
                  (renamed > 0 ? $"（うち {renamed} 個は同名回避で改名）" : "") +
@@ -802,13 +855,21 @@ public sealed class R24MainViewModel : ObservableObject
 
         // Unassign keeps the WAV in AUDIO\ as a take (that's how the R24 works). The checkbox is the
         // opt-in escape hatch for actually tidying the folder up.
-        bool? deleteFile = _dlg.AskUnassign(new UnassignRequest(row.Number, row.RecordedName));
-        if (deleteFile == null) return;
+        bool pendingImport = row.IsPendingImport, canDelete = _project.CanDeleteFile(row.Index);
+        string? note = canDelete ? null
+            : pendingImport ? "取り込みはまだ保存していないので、予定を取り消して未割り当てにします（取り込み元のファイルはそのままです）。"
+            : row.IsMissing ? "割り当てられたWAVは AUDIO フォルダに見つかりません。割り当ての記録だけを消します。"
+            : "このWAVはほかのトラックでも使われているため、割り当てだけを解除します。";
+        bool? answer = _dlg.AskUnassign(new UnassignRequest(row.Number, row.RecordedName, note));
+        if (answer == null) return;
+        bool deleteFile = answer.Value && canDelete;
 
         if (PreviewSlot == row.Index) StopPreview();
-        _project.RemoveTrack(row.Index, deleteFile.Value);
+        _project.RemoveTrack(row.Index, deleteFile);
         RefreshAllRows();
-        Status = deleteFile.Value
+        Status = pendingImport ? $"TRACK {row.Number:D2} の取り込み予定を取り消し、未割り当てにしました（保存で確定）。"
+            : !canDelete ? $"TRACK {row.Number:D2} を解除予定にしました（保存で確定）。"
+            : deleteFile
             ? $"TRACK {row.Number:D2} を解除し、ファイルも削除予定にしました（保存で確定）。"
             : $"TRACK {row.Number:D2} を解除予定にしました（WAVはテイクとして残ります／保存で確定）。";
     }
@@ -825,14 +886,15 @@ public sealed class R24MainViewModel : ObservableObject
         string kind = take.IsStereo ? "Stereo" : "Mono";
         var ts = TimeSpan.FromSeconds(take.Seconds);
         string held = take.HeldByTrack is int n ? $"  ← TRACK {n:D2} で使用中" : "";
-        return $"{take.FileName}   ({kind}, {ts:mm\\:ss}){held}";
+        string length = ts.TotalHours >= 1 ? ts.ToString(@"h\:mm\:ss") : ts.ToString(@"mm\:ss");
+        return $"{take.FileName}   ({kind}, {length}){held}";
     }
 
     /// <summary>Point a slot at one of its takes (pending until save).</summary>
     public void SwitchTake(R24TrackRow row, string fileName)
     {
-        if (_project == null) return;
-        if (string.Equals(row.RecordedName, fileName, StringComparison.OrdinalIgnoreCase)) return; // already current
+        if (_project == null || IsBusy) return;
+        if (row.IsPresent && string.Equals(row.RecordedName, fileName, StringComparison.OrdinalIgnoreCase)) return; // already current
         try
         {
             // Taking a WAV that another slot holds empties that slot — the device does this silently,
@@ -847,9 +909,10 @@ public sealed class R24MainViewModel : ObservableObject
             }
 
             if (PreviewSlot == row.Index) StopPreview();
+            bool clickSlotEmpty = _project.HasEmptyClickSlot;
             _project.AssignTake(row.Index, fileName);
             RefreshAllRows();
-            RefreshClickMarks();
+            AskAboutClickSlot(row.Index, clickSlotEmpty);
             Status = $"TRACK {row.Number:D2} のテイクを '{fileName}' に切り替えました（保存で確定）。";
         }
         catch (Exception ex)
@@ -862,7 +925,7 @@ public sealed class R24MainViewModel : ObservableObject
 
     public void RequestSwap(int srcIndex, int destIndex)
     {
-        if (_project == null || srcIndex == destIndex) return;
+        if (_project == null || IsBusy || srcIndex == destIndex) return;
         var a = Row(srcIndex); var b = Row(destIndex);
         if (a == null || b == null) return;
 
@@ -878,8 +941,10 @@ public sealed class R24MainViewModel : ObservableObject
         try
         {
             StopPreview();
+            bool clickSlotEmpty = _project.HasEmptyClickSlot;
             _project.SwapTracks(srcIndex, destIndex);
             RefreshAllRows();
+            AskAboutClickSlot(a.IsPresent ? srcIndex : destIndex, clickSlotEmpty && move);
             Status = move
                 ? $"TRACK {a.Number:D2} を TRACK {b.Number:D2} へ移動しました（保存で確定）。"
                 : $"TRACK {a.Number:D2} と TRACK {b.Number:D2} を入れ替えました（保存で確定）。";
@@ -898,7 +963,8 @@ public sealed class R24MainViewModel : ObservableObject
     {
         if (_project == null || IsBusy) return false;
         if (!ConfirmSaveTo(_project.FolderPath)) return false;
-        return await RunSaveAsync(saveAs: false);
+        StopPreview(); // the player holds the WAV open; Save may have to delete it
+        return await RunSaveAsync(saveAsFolder: null);
     }
 
     /// <summary>Save As (= 名前を付けて保存): write the project into a NEW folder + point the card at it.</summary>
@@ -922,11 +988,7 @@ public sealed class R24MainViewModel : ObservableObject
         if (!ConfirmSaveTo(folder)) return;
 
         StopPreview();
-        _project.SetFolder(folder);
-        _isNewProject = true; // a save-as makes a fresh project -> becomes the card's current project
-        FolderPath = folder;
-        ProjectName = answer.ProjectName;
-        await RunSaveAsync(saveAs: true);
+        await RunSaveAsync(saveAsFolder: folder);
     }
 
     /// <summary>Shared confirm prompts (overwrite / protect / default-location) before a save.</summary>
@@ -961,16 +1023,25 @@ public sealed class R24MainViewModel : ObservableObject
         return true;
     }
 
-    private async System.Threading.Tasks.Task<bool> RunSaveAsync(bool saveAs)
+    /// <param name="saveAsFolder">
+    /// New folder for a save-as, or null to save in place. The view moves to it only once the save went
+    /// through: a save-as that fails leaves the project where it was.
+    /// </param>
+    private async System.Threading.Tasks.Task<bool> RunSaveAsync(string? saveAsFolder)
     {
         IsBusy = true;
-        ProgressValue = 0; ProgressText = saveAs ? "名前を付けて保存を開始…" : "保存を開始…"; ProgressEta = "";
+        ProgressValue = 0; ProgressText = saveAsFolder != null ? "名前を付けて保存を開始…" : "保存を開始…"; ProgressEta = "";
         try
         {
-            var report = await System.Threading.Tasks.Task.Run(() => _project!.Save(MakeProgress()));
+            var progress = MakeProgress();
+            var report = await System.Threading.Tasks.Task.Run(() =>
+                saveAsFolder != null ? _project!.SaveAs(saveAsFolder, progress) : _project!.Save(progress));
+
+            FolderPath = _project!.FolderPath;
+            ProjectName = Path.GetFileName(FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
             // A new project (incl. save-as) becomes the card's current project; existing edits don't touch SYS.
-            if (_isNewProject) TryWriteCardPointer();
+            if (_isNewProject || saveAsFolder != null) TryWriteCardPointer();
 
             _isNewProject = false;
             RefreshAllRows();

@@ -25,7 +25,11 @@ public partial class HomeView : UserControl, INotifyPropertyChanged
     {
         _host = host;
         Recents.Clear();
-        foreach (var r in recents) Recents.Add(r);
+        foreach (var r in recents)
+        {
+            Recents.Add(r);
+            _ = r.RefreshLastModifiedAsync();   // never throws: a failed read shows as —
+        }
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasRecents)));
     }
 

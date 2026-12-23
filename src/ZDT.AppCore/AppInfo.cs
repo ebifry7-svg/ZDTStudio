@@ -4,7 +4,7 @@ namespace L12.App;
 public static class AppInfo
 {
     /// <summary>User-facing version. Bump as milestones land.</summary>
-    public const string Version = "1.1.2";
+    public const string Version = "1.1.3";
 
     public const string Copyright = "© 2026 knhr";
 

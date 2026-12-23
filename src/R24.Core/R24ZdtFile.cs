@@ -67,7 +67,28 @@ public sealed class R24ZdtFile
         return new R24ZdtFile(ms.ToArray());
     }
 
-    public void Save(string path) => File.WriteAllBytes(path, _data);
+    /// <summary>
+    /// Write through "path.tmp" and rename, so a write that stops halfway (the card is pulled) leaves the
+    /// previous file whole: without a readable PRJDATA.ZDT the device cannot open the project at all.
+    /// </summary>
+    public void Save(string path)
+    {
+        string tmp = path + ".tmp";
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(_data);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
+    }
 
     public byte[] ToBytes() => (byte[])_data.Clone();
 
@@ -173,9 +194,9 @@ public sealed class R24ZdtFile
 
     // ---- click (metronome block, decoded 2026-07-22, corrected 2026-07-24) -----
 
-    // 0x26F0 = click MODE/timing: 0 = OFF, 1 = PLAY&REC, 3 = PLAY (REC is presumably 2). The mode says
-    //   WHEN the click sounds, not whether a source exists. OFF=0 was a hunch until a factory-reset
-    //   project (2026-07-31) turned up holding 0.
+    // 0x26F0 = click MODE/timing: 0 = OFF, 1 = PLAY&REC, 2 = REC only, 3 = PLAY — all confirmed on
+    //   hardware (2 by PRJ012, 2026-08-01). The mode says WHEN the click sounds, not whether a source
+    //   exists.
     // 0x26FC = which track is the click source. 0 = NO track designated (factory reset value); mono
     //   track N = N+4, stereo pair on odd track N = 28+(N+1)/2 — both formulas confirmed against
     //   device-written samples. The click SOURCE is the WAV on the designated track if present, else
@@ -197,8 +218,8 @@ public sealed class R24ZdtFile
     /// </summary>
     public const int ClickTrackNone = 0;
 
-    /// <summary>Modes in which the click is active (sounds). OFF (=0 hunch) not yet confirmed, so treat only 1/3 as on.</summary>
-    public bool ClickModeIsActive => GetU32(ClickModeOffset) is 1 or 3;
+    /// <summary>Modes in which the click sounds: PLAY&amp;REC, REC only, PLAY.</summary>
+    public bool ClickModeIsActive => GetU32(ClickModeOffset) is 1 or 2 or 3;
 
     /// <summary>Raw click mode (0x26F0). Preserve an existing project's value; write <see cref="ClickModeDefault"/> for a fresh assign.</summary>
     public int ClickMode { get => GetU32(ClickModeOffset); set => SetU32(ClickModeOffset, value); }

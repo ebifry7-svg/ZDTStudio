@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -5,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace L12.App;
 
 /// <summary>A recently-opened project, remembered on the home screen.</summary>
-public sealed class RecentEntry
+public sealed class RecentEntry : INotifyPropertyChanged
 {
     public string Path { get; set; } = "";
     public string Device { get; set; } = "";      // "L12" / "R24"
@@ -14,32 +15,49 @@ public sealed class RecentEntry
     public DateTime LastOpened { get; set; }
 
     /// <summary>
-    /// When PRJDATA.ZDT was last written — by this app or by the device itself. Read from the file
-    /// each time, not stored. Null when the file is missing or the date can't be trusted: a device
-    /// whose clock was never set counts from 2010-01-01 (every R24 sample saved on such a unit reads
-    /// 2010-01-01 00:00-03:42), so anything before 2011 is treated as "unknown".
+    /// When PRJDATA.ZDT was last written — by this app or by the device itself, as of the last
+    /// <see cref="RefreshLastModifiedAsync"/>; not stored. Null when the file is missing or the date
+    /// can't be trusted: a device whose clock was never set counts from 2010-01-01 (every R24 sample
+    /// saved on such a unit reads 2010-01-01 00:00-03:42), so anything before 2011 is treated as "unknown".
     /// </summary>
     [JsonIgnore]
-    public DateTime? LastModified
-    {
-        get
-        {
-            try
-            {
-                var f = new FileInfo(System.IO.Path.Combine(Path, DeviceDetect.ZdtName));
-                if (!f.Exists) return null;
-                var t = f.LastWriteTime;
-                return t < UnsetClockLimit ? null : t;
-            }
-            catch { return null; }
-        }
-    }
+    public DateTime? LastModified { get; private set; }
+
+    private bool _modifiedRead;
 
     private static readonly DateTime UnsetClockLimit = new(2011, 1, 1);
 
-    /// <summary>Home-screen text for <see cref="LastModified"/>.</summary>
+    /// <summary>Home-screen text for <see cref="LastModified"/>; empty until it has been read.</summary>
     [JsonIgnore]
-    public string LastModifiedText => LastModified is { } t ? t.ToString("yyyy/MM/dd HH:mm") : "—";
+    public string LastModifiedText =>
+        !_modifiedRead ? "" : LastModified is { } t ? t.ToString("yyyy/MM/dd HH:mm") : "—";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <summary>
+    /// Read PRJDATA's timestamp on a worker thread, then notify the binding. A recent project can sit
+    /// on an offline network share, where one stat blocks for seconds; on the UI thread that froze the
+    /// home screen before it drew. Awaited from the UI thread, the notification comes back on it.
+    /// </summary>
+    public async Task RefreshLastModifiedAsync()
+    {
+        string zdt = System.IO.Path.Combine(Path, DeviceDetect.ZdtName);
+        LastModified = await Task.Run(() => ReadLastModified(zdt));
+        _modifiedRead = true;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(LastModifiedText)));
+    }
+
+    private static DateTime? ReadLastModified(string zdt)
+    {
+        try
+        {
+            var f = new FileInfo(zdt);
+            if (!f.Exists) return null;
+            var t = f.LastWriteTime;
+            return t < UnsetClockLimit ? null : t;
+        }
+        catch { return null; }
+    }
 }
 
 /// <summary>
@@ -75,25 +93,32 @@ public sealed class AppSettings
     {
         try
         {
-            if (File.Exists(FilePath))
-            {
-                var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath)) ?? new AppSettings();
-                // A newer/unknown schema we can't understand -> start clean rather than misread it.
-                if (s.SchemaVersion is < 0 or > CurrentSchema) return new AppSettings();
-                s.Sanitize();
-                return s;
-            }
+            if (File.Exists(FilePath)) return Parse(File.ReadAllText(FilePath));
         }
         catch { /* missing / corrupt / unreadable -> fall back to defaults (self-healing on next Save) */ }
         return new AppSettings();
     }
 
-    /// <summary>Clean up stale/invalid state (unknown JSON fields are already ignored by the deserializer).</summary>
+    /// <summary>Settings from their stored text. Throws when it is not valid JSON.</summary>
+    public static AppSettings Parse(string json)
+    {
+        var s = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+        // A newer/unknown schema we can't understand -> start clean rather than misread it.
+        if (s.SchemaVersion is < 0 or > CurrentSchema) return new AppSettings();
+        s.Sanitize();
+        return s;
+    }
+
+    /// <summary>
+    /// Clean up invalid state (unknown JSON fields are already ignored by the deserializer). Must not
+    /// touch the disk: this runs before the window appears, where an offline network share blocks for
+    /// seconds, and a recent project on a card that isn't inserted is no reason to forget it.
+    /// </summary>
     private void Sanitize()
     {
         SchemaVersion = CurrentSchema;
         Recent ??= new();
-        Recent.RemoveAll(r => r == null || string.IsNullOrEmpty(r.Path) || !Directory.Exists(r.Path));
+        Recent.RemoveAll(r => r == null || string.IsNullOrEmpty(r.Path));
         if (Recent.Count > MaxRecent) Recent.RemoveRange(MaxRecent, Recent.Count - MaxRecent);
         if (WindowWidth is < 640 or > 6000 || double.IsNaN(WindowWidth)) WindowWidth = 1040;
         if (WindowHeight is < 480 or > 4000 || double.IsNaN(WindowHeight)) WindowHeight = 680;
@@ -111,10 +136,21 @@ public sealed class AppSettings
 
     // ---- recent list -------------------------------------------------------
 
-    public void AddRecent(string path, DeviceKind device)
+    public bool IsRecent(string path) =>
+        Recent.Any(r => string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase));
+
+    public void RemoveRecent(string path)
+    {
+        Recent.RemoveAll(r => string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase));
+        Save();
+    }
+
+    /// <param name="replaces">Path this project had before a rename; that entry goes.</param>
+    public void AddRecent(string path, DeviceKind device, string? replaces = null)
     {
         if (string.IsNullOrEmpty(path)) return;
-        Recent.RemoveAll(r => string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase));
+        Recent.RemoveAll(r => string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(r.Path, replaces, StringComparison.OrdinalIgnoreCase));
         Recent.Insert(0, new RecentEntry { Path = path, Device = device.ToString(), LastOpened = DateTime.Now });
         if (Recent.Count > MaxRecent) Recent.RemoveRange(MaxRecent, Recent.Count - MaxRecent);
         Save();

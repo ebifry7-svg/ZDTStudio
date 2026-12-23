@@ -25,7 +25,7 @@ public partial class ShellWindow : Window, IShellHost
 
     public void ShowHome()
     {
-        if (!ConfirmLeaveCurrent()) return;
+        if (!LeaveCurrent()) return;
         _current = null;
         _home.Configure(this, _settings.Recent);
         Host.Content = _home;
@@ -38,7 +38,7 @@ public partial class ShellWindow : Window, IShellHost
     /// <summary>Switch to a device view. False when the user cancelled leaving the current one.</summary>
     private bool TryShowDevice(DeviceKind kind)
     {
-        if (!ConfirmLeaveCurrent()) return false;
+        if (!LeaveCurrent()) return false;
         _current = kind == DeviceKind.R24 ? EnsureR24() : EnsureL12();
         Host.Content = _current;
         HomeBar.Visibility = Visibility.Visible;
@@ -51,6 +51,22 @@ public partial class ShellWindow : Window, IShellHost
         var kind = DeviceDetect.FromFolder(folder);
         if (kind == DeviceKind.Unknown)
         {
+            // A recent project that is not there right now: usually a card that isn't inserted, so the
+            // entry stays unless the user says otherwise.
+            if (_settings.IsRecent(folder) && !System.IO.Directory.Exists(folder))
+            {
+                if (MessageBox.Show(
+                        $"このフォルダが見つかりません。\n{folder}\n\n" +
+                        "SDカードを挿していない場合は、挿してからもう一度開いてください。\n\n" +
+                        "「最近のプロジェクト」から外しますか？",
+                        "フォルダが見つかりません", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                        MessageBoxResult.No) == MessageBoxResult.Yes)
+                {
+                    _settings.RemoveRecent(folder);
+                    if (_current == null) _home.Configure(this, _settings.Recent);
+                }
+                return;
+            }
             MessageBox.Show(
                 "このフォルダには、プロジェクトのデータ（PRJDATA.ZDT）が見当たりませんでした。\n\n" +
                 "プロジェクトのフォルダ（PRJDATA.ZDT が入っているフォルダ）を選んで、もう一度お試しください。",
@@ -63,7 +79,8 @@ public partial class ShellWindow : Window, IShellHost
         _current?.OpenProjectPath(folder);
     }
 
-    public void RememberRecent(string folder, DeviceKind device) => _settings.AddRecent(folder, device);
+    public void RememberRecent(string folder, DeviceKind device, string? replaces = null) =>
+        _settings.AddRecent(folder, device, replaces);
 
     // ---- view instances (reused) -------------------------------------------
 
@@ -82,6 +99,17 @@ public partial class ShellWindow : Window, IShellHost
     private void Home_Click(object sender, RoutedEventArgs e) => ShowHome();
 
     // ---- unsaved-changes handling ------------------------------------------
+
+    /// <summary>
+    /// Leave the current view, asking about unsaved changes first. The views are reused, so changes the
+    /// user chose to discard have to be dropped here or they would still be queued on return.
+    /// </summary>
+    private bool LeaveCurrent()
+    {
+        if (!ConfirmLeaveCurrent()) return false;
+        if (_current != null && _current.HasUnsavedChanges()) _current.CloseProject(); // still unsaved = discarded
+        return true;
+    }
 
     /// <summary>Prompt if the current view has unsaved changes before leaving it. Returns false to cancel.</summary>
     public bool ConfirmLeaveCurrent()

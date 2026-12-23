@@ -9,12 +9,12 @@
         <TextBlock x:Name="FileText" Foreground="{StaticResource FgDim}" Margin="0,6,0,0"
                    TextTrimming="CharacterEllipsis"/>
 
-        <TextBlock Margin="0,14,0,0" Foreground="{StaticResource FgDim}" FontSize="11" TextWrapping="Wrap"
+        <TextBlock x:Name="NoteText" Margin="0,14,0,0" Foreground="{StaticResource FgDim}" FontSize="11" TextWrapping="Wrap"
                    Text="解除してもWAVファイルはプロジェクト内に残り、テイクとして再び割り当てできます（R24本体と同じ動作です）。"/>
 
         <CheckBox x:Name="DeleteBox" Margin="0,14,0,0" Foreground="{StaticResource Fg}"
                   Content="解除と同時に実ファイルを削除する"/>
-        <TextBlock Margin="24,4,0,0" Foreground="{StaticResource Mute}" FontSize="11" TextWrapping="Wrap"
+        <TextBlock x:Name="DeleteNote" Margin="24,4,0,0" Foreground="{StaticResource Mute}" FontSize="11" TextWrapping="Wrap"
                    Text="※ WAVを完全に削除し、テイク履歴からも取り除きます。元に戻せません（保存時に実行）。"/>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">

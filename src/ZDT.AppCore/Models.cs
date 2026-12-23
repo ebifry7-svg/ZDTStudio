@@ -24,8 +24,8 @@ public sealed class TrackRow : ObservableObject
     /// <summary>Play/pause glyph for this row's transport button (▶ normally, ⏸ when this track is playing).</summary>
     public string TransportGlyph { get => _transportGlyph; set => Set(ref _transportGlyph, value); }
 
-    /// <summary>Local WAV path to preview (existing track file, or the pending import source).</summary>
-    public string? PreviewPath => _track.ExistingPath ?? _track.ImportSource;
+    /// <summary>Local WAV to preview: what the track will hold, so a queued import wins over the current file.</summary>
+    public string? PreviewPath => _track.ImportSource ?? _track.ExistingPath;
     public bool CanPreview => PreviewPath != null;
 
     /// <summary>Track length from the WAV header (0 if unknown). Lets the seek bar get its range immediately.</summary>

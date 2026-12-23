@@ -11,11 +11,17 @@ public partial class R24UnassignDialog : Window
     /// <summary>True when the user asked for the WAV itself to be deleted, not just unassigned.</summary>
     public bool DeleteFile => DeleteBox.IsChecked == true;
 
-    public R24UnassignDialog(int trackNumber, string fileName)
+    /// <param name="noFileNote">See <see cref="UnassignRequest"/>: set when there is no WAV to delete.</param>
+    public R24UnassignDialog(int trackNumber, string fileName, string? noFileNote)
     {
         InitializeComponent();
         HeadText.Text = $"TRACK {trackNumber:D2} の割り当てを解除しますか？";
         FileText.Text = string.IsNullOrEmpty(fileName) ? "" : fileName;
+        if (noFileNote != null)
+        {
+            NoteText.Text = noFileNote;
+            DeleteBox.Visibility = DeleteNote.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void Ok_Click(object sender, RoutedEventArgs e)

@@ -50,7 +50,28 @@ public sealed class ZdtFile
         return new ZdtFile(ms.ToArray());
     }
 
-    public void Save(string path) => File.WriteAllBytes(path, _data);
+    /// <summary>
+    /// Write through "path.tmp" and rename, so a write that stops halfway (the card is pulled) leaves the
+    /// previous file whole: without a readable PRJDATA.ZDT the device cannot open the project at all.
+    /// </summary>
+    public void Save(string path)
+    {
+        string tmp = path + ".tmp";
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(_data);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
+    }
 
     public byte[] ToBytes() => (byte[])_data.Clone();
 
