@@ -257,7 +257,7 @@
                                 <ColumnDefinition Width="70"/><ColumnDefinition Width="*"/><ColumnDefinition Width="64"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0" Text="FX Return"/>
-                            <Slider Grid.Column="1" Minimum="0" Maximum="127" Value="{Binding FxReturnLevel}" VerticalAlignment="Center"/>
+                            <Slider Grid.Column="1" Minimum="0" Maximum="127" Value="{Binding FxReturnLevel}" IsEnabled="{Binding EqFxAvailable}" VerticalAlignment="Center"/>
                             <TextBlock Grid.Column="2" Text="{Binding FxReturnDbText}" HorizontalAlignment="Right" Foreground="{StaticResource FgDim}"/>
                         </Grid>
                     </StackPanel>

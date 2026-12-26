@@ -38,8 +38,14 @@ public interface IDeviceView
     /// <summary>Load a project folder into this view.</summary>
     void OpenProjectPath(string folder);
 
-    /// <summary>Drop the open project and its unsaved changes; nothing is written.</summary>
+    /// <summary>Drop the open project and its unsaved changes. The L-12 view also renames swapped track files back.</summary>
     void CloseProject();
+
+    /// <summary>The user goes elsewhere; the project stays loaded, but another window may open it.</summary>
+    void LetGoOfFolder();
+
+    /// <summary>The user is back. Closes the project, and says so, if another window has it now.</summary>
+    void TakeFolderBack();
 
     /// <summary>Stop the WAV preview: once the view is left, nothing on screen could.</summary>
     void StopPreview();

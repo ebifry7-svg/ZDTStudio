@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using ZDT.Shared;
 
 namespace R24.Core;
 
@@ -72,28 +73,18 @@ public sealed class R24ZdtFile
     /// previous file whole: without a readable PRJDATA.ZDT the device cannot open the project at all.
     /// </summary>
     /// <returns>The bytes written: an edit made meanwhile is not among them.</returns>
-    public byte[] Save(string path)
+    /// <param name="overwrite">Without it, a file that has turned up there is an error and stays.</param>
+    public byte[] Save(string path, bool overwrite = true)
     {
         byte[] data = ToBytes();
-        string tmp = path + ".tmp";
-        try
-        {
-            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.Write(data);
-                fs.Flush(flushToDisk: true);
-            }
-            File.Move(tmp, path, overwrite: true);
-            return data;
-        }
-        catch
-        {
-            try { File.Delete(tmp); } catch { /* best effort */ }
-            throw;
-        }
+        WorkFile.WriteBytes(path, data, overwrite);
+        return data;
     }
 
     public byte[] ToBytes() => (byte[])_data.Clone();
+
+    /// <summary>Go back to what <see cref="ToBytes"/> has returned.</summary>
+    internal void Restore(byte[] bytes) => bytes.CopyTo(_data, 0);
 
     private void ValidateHeader()
     {

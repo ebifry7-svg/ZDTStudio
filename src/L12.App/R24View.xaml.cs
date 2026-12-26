@@ -7,7 +7,8 @@ namespace L12.App;
 public partial class R24View : UserControl, IDeviceView
 {
     private readonly R24MainViewModel _vm = new(WpfPlatform.Instance);
-    private const string TrackDragFormat = "R24Track";
+    // Of this window only: a track number dragged here from another one is of another project.
+    private static readonly string TrackDragFormat = $"R24Track {Environment.ProcessId}";
 
     public R24View()
     {
@@ -28,6 +29,8 @@ public partial class R24View : UserControl, IDeviceView
     public System.Threading.Tasks.Task<bool> SaveAsync() => _vm.SaveAsync();
     public void OpenProjectPath(string folder) => _vm.OpenPath(folder);
     public void CloseProject() => _vm.CloseProject();
+    public void LetGoOfFolder() => _vm.LetGoOfFolder();
+    public void TakeFolderBack() => _vm.TakeFolderBack();
     public void StopPreview() => _vm.StopPreview();
 
     private void ProjectName_MouseDown(object sender, MouseButtonEventArgs e)
@@ -92,7 +95,7 @@ public partial class R24View : UserControl, IDeviceView
             {
                 var item = new MenuItem
                 {
-                    Header = _vm.TakeMenuLabel(take),
+                    Header = _vm.TakeMenuLabel(take).Replace("_", "__"), // a single one would mark an access key
                     IsCheckable = true,
                     IsChecked = take.IsCurrent,
                     Tag = take.FileName

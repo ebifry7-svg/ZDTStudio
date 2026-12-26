@@ -33,7 +33,10 @@ public partial class ShellWindow : Window, IShellHost
         Title = "ZDT Studio";
     }
 
-    public void ShowDevice(DeviceKind kind) => TryShowDevice(kind);
+    public void ShowDevice(DeviceKind kind)
+    {
+        if (TryShowDevice(kind)) _current?.TakeFolderBack();
+    }
 
     /// <summary>Switch to a device view. False when the user cancelled leaving the current one.</summary>
     private bool TryShowDevice(DeviceKind kind)
@@ -77,6 +80,7 @@ public partial class ShellWindow : Window, IShellHost
         // straight back here (it belongs to the other device) and ask the same question again.
         if (!TryShowDevice(kind)) return;
         _current?.OpenProjectPath(folder);
+        _current?.TakeFolderBack(); // not opened: the view goes on with the one it had
     }
 
     public void RememberRecent(string folder, DeviceKind device, string? replaces = null) =>
@@ -109,6 +113,7 @@ public partial class ShellWindow : Window, IShellHost
         if (!ConfirmLeaveCurrent()) return false;
         _current?.StopPreview();
         if (_current != null && _current.HasUnsavedChanges()) _current.CloseProject(); // still unsaved = discarded
+        _current?.LetGoOfFolder();
         return true;
     }
 
@@ -158,7 +163,7 @@ public partial class ShellWindow : Window, IShellHost
             "「はい」= 保存して終了 / 「いいえ」= 破棄して終了 / 「キャンセル」= 終了しない",
             "終了確認", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
         if (r == MessageBoxResult.Cancel) { e.Cancel = true; return; }
-        if (r == MessageBoxResult.No) return;
+        if (r == MessageBoxResult.No) { _current.CloseProject(); return; }
 
         e.Cancel = true;
         _ = SaveThenCloseAsync(_current);

@@ -83,7 +83,8 @@ public sealed class AppSettings
 
     // ---- persistence -------------------------------------------------------
 
-    private static string Dir =>
+    /// <summary>Where the settings are kept. Set only by tests.</summary>
+    public static string Dir { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZDT Studio");
     private static string FilePath => Path.Combine(Dir, "settings.json");
 
@@ -124,7 +125,21 @@ public sealed class AppSettings
         if (WindowHeight is < 480 or > 4000 || double.IsNaN(WindowHeight)) WindowHeight = 680;
     }
 
+    /// <summary>Another window may have opened or removed projects since we read the list: go on from that.</summary>
+    private void TakeStoredRecent()
+    {
+        try { if (File.Exists(FilePath)) Recent = Parse(File.ReadAllText(FilePath)).Recent; }
+        catch { /* ours, then */ }
+    }
+
+    /// <summary>Store the settings, except the recent list: that has been stored with each change of it.</summary>
     public void Save()
+    {
+        TakeStoredRecent();
+        Write();
+    }
+
+    private void Write()
     {
         try
         {
@@ -141,18 +156,20 @@ public sealed class AppSettings
 
     public void RemoveRecent(string path)
     {
+        TakeStoredRecent();
         Recent.RemoveAll(r => string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase));
-        Save();
+        Write();
     }
 
     /// <param name="replaces">Path this project had before a rename; that entry goes.</param>
     public void AddRecent(string path, DeviceKind device, string? replaces = null)
     {
         if (string.IsNullOrEmpty(path)) return;
+        TakeStoredRecent();
         Recent.RemoveAll(r => string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase) ||
                               string.Equals(r.Path, replaces, StringComparison.OrdinalIgnoreCase));
         Recent.Insert(0, new RecentEntry { Path = path, Device = device.ToString(), LastOpened = DateTime.Now });
         if (Recent.Count > MaxRecent) Recent.RemoveRange(MaxRecent, Recent.Count - MaxRecent);
-        Save();
+        Write();
     }
 }

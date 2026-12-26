@@ -1,15 +1,20 @@
 using System.Buffers.Binary;
 using System.Text;
+using ZDT.Shared;
 
 namespace R24.Core;
 
 /// <summary>Parsed WAV format info plus where the PCM data lives.</summary>
+/// <param name="Uncounted">There may be more audio than the header tells of (still being written, or cut short).</param>
+/// <param name="Cut">The file ends before the audio its header tells of does. <see cref="DataLength"/> is what is there.</param>
 public sealed record WavInfo(
     int Channels,
     int SampleRate,
     int BitsPerSample,
     long DataOffset,
-    long DataLength)
+    long DataLength,
+    bool Uncounted = false,
+    bool Cut = false)
 {
     public int BytesPerFrame => Channels * (BitsPerSample / 8);
 
@@ -48,7 +53,7 @@ public static class R24Wav
 
         int channels = 0, sampleRate = 0, bits = 0;
         long dataOffset = -1, dataLength = 0;
-        bool haveFmt = false;
+        bool haveFmt = false, cut = false;
 
         while (fs.Position + 8 <= fs.Length)
         {
@@ -62,11 +67,20 @@ public static class R24Wav
                 channels = br.ReadUInt16();
                 sampleRate = (int)br.ReadUInt32();
                 br.ReadUInt32();            // byte rate
-                br.ReadUInt16();            // block align
+                int align = br.ReadUInt16();
                 bits = br.ReadUInt16();
                 haveFmt = true;
-                if (fmt != 1 && fmt != 0xFFFE)
+                if (fmt == 0xFFFE) // extensible: the format proper starts the GUID at the end; float comes this way too
+                {
+                    if (size < 40) throw new InvalidDataException("WAV has a broken fmt chunk.");
+                    br.ReadBytes(8);        // extra size, valid bits, channel mask
+                    fmt = br.ReadUInt16();
+                }
+                if (fmt != 1)
                     throw new InvalidDataException($"Unsupported WAV encoding (format {fmt}); PCM required.");
+                // Such as 24 bit in 4 bytes: read by the bits alone, the samples would come out shifted.
+                if (align != 0 && align != channels * (bits / 8))
+                    throw new InvalidDataException($"Unsupported WAV layout ({channels} ch, {bits} bit, but {align} bytes per frame).");
             }
             else if (id == "data")
             {
@@ -74,6 +88,7 @@ public static class R24Wav
                 // A WAV written to a pipe carries a placeholder size (0xFFFFFFFF from ffmpeg), so never
                 // believe more than the file holds.
                 dataLength = Math.Min(size, fs.Length - fs.Position);
+                cut = dataLength < size;
                 if (haveFmt) break;
             }
 
@@ -82,7 +97,7 @@ public static class R24Wav
 
         if (!haveFmt) throw new InvalidDataException("WAV has no fmt chunk.");
         if (dataOffset < 0) throw new InvalidDataException("WAV has no data chunk.");
-        return new WavInfo(channels, sampleRate, bits, dataOffset, dataLength);
+        return new WavInfo(channels, sampleRate, bits, dataOffset, dataLength, !RiffTail.IsPlain(br, dataOffset + dataLength, dataLength % 2 != 0), cut);
     }
 
     // ---- Writing -----------------------------------------------------------
@@ -117,89 +132,46 @@ public static class R24Wav
     }
 
     /// <summary>
-    /// Copy an arbitrary PCM WAV's audio into a new R24-format track file (standard 44-byte header).
-    /// Optionally pad the tail with silence up to <paramref name="padToFrames"/> frames.
-    ///
-    /// Tail padding is NOT what the R24 does: PRJ010 (recorded on hardware in two passes) keeps
-    /// 9.8s and 21.5s tracks side by side, aligned at frame 0, and pads only the *front* of a
-    /// later-punched take. So callers should leave this at 0 — the parameter survives for the
-    /// opt-in PadTracksToCommonLength path only.
+    /// Copy an arbitrary PCM WAV's audio into a new R24-format track file (standard 44-byte header), up to a
+    /// temporary file next to <paramref name="destPath"/>, whose path is returned. The length stays as it is:
+    /// PRJ010 (recorded on hardware in two passes) keeps 9.8s and 21.5s tracks side by side, aligned at frame
+    /// 0, and pads only the *front* of a later-punched take.
     /// </summary>
-    public static void WriteTrack(string srcPath, string destPath, WavInfo src, long padToFrames = 0,
-        Action<long>? onBytesWritten = null) =>
-        Atomically(destPath, tmp => WriteTrackTo(srcPath, tmp, src, padToFrames, onBytesWritten));
+    public static string StageTrack(string srcPath, string destPath, WavInfo src, Action<long>? onBytesWritten) =>
+        WorkFile.Stage(destPath, output => WriteTrackTo(srcPath, output, src, onBytesWritten));
 
-    /// <summary>
-    /// Write through "dest.tmp" and rename when complete. A write that stops halfway then never leaves
-    /// a broken WAV under the real name, and the source may be the destination itself.
-    /// </summary>
-    private static void Atomically(string destPath, Action<string> write)
+    private static void WriteTrackTo(string srcPath, FileStream output, WavInfo src, Action<long>? onBytesWritten)
     {
-        string tmp = destPath + ".tmp";
-        try
-        {
-            write(tmp);
-            File.Move(tmp, destPath, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(tmp); } catch { /* best effort */ }
-            throw;
-        }
-    }
-
-    private static void WriteTrackTo(string srcPath, string destPath, WavInfo src, long padToFrames,
-        Action<long>? onBytesWritten)
-    {
-        long srcFrames = src.FrameCount;
-        long outFrames = Math.Max(srcFrames, padToFrames);
-        long outDataLen = outFrames * src.BytesPerFrame;
+        long outDataLen = src.FrameCount * src.BytesPerFrame; // whole frames only
 
         var header = BuildHeader(src.Channels, src.SampleRate, src.BitsPerSample, outDataLen);
 
-        using var input = File.OpenRead(srcPath);
+        using var input = File.OpenRead(srcPath); // and nobody can write to it from here on
+        if (ReadInfo(srcPath) != src) throw ChangedWhileSaving(srcPath);
         input.Position = src.DataOffset;
-        using var output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None,
-            1 << 22, FileOptions.SequentialScan);
         try { output.SetLength(StandardDataOffset + outDataLen); output.Position = 0; } catch { /* best effort */ }
         output.Write(header, 0, header.Length);
 
-        long srcBytes = srcFrames * src.BytesPerFrame; // whole frames only
-        long remaining = srcBytes;
+        long remaining = outDataLen;
         var buf = new byte[4 << 20]; // 4 MB buffer
         while (remaining > 0)
         {
             int want = (int)Math.Min(buf.Length, remaining);
             int got = input.Read(buf, 0, want);
-            if (got <= 0) break;
+            if (got <= 0) throw ChangedWhileSaving(srcPath);
             output.Write(buf, 0, got);
             remaining -= got;
             onBytesWritten?.Invoke(got);
         }
-
-        long padBytes = outDataLen - srcBytes;
-        if (padBytes > 0)
-        {
-            Array.Clear(buf);
-            while (padBytes > 0)
-            {
-                int chunk = (int)Math.Min(buf.Length, padBytes);
-                output.Write(buf, 0, chunk);
-                padBytes -= chunk;
-                onBytesWritten?.Invoke(chunk);
-            }
-        }
     }
 
     /// <summary>Fast whole-file copy (already-valid R24 track WAV) with a large buffer and pre-allocation.</summary>
-    public static void CopyFile(string srcPath, string destPath, Action<long>? onBytesWritten = null) =>
-        Atomically(destPath, tmp => CopyFileTo(srcPath, tmp, onBytesWritten));
+    public static void CopyFile(string srcPath, string destPath, Action<long>? onBytesWritten = null, Action<string>? beforeMove = null) =>
+        WorkFile.Write(destPath, output => CopyFileTo(srcPath, output, onBytesWritten), overwrite: false, beforeMove);
 
-    private static void CopyFileTo(string srcPath, string destPath, Action<long>? onBytesWritten)
+    private static void CopyFileTo(string srcPath, FileStream output, Action<long>? onBytesWritten)
     {
         using var input = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            1 << 22, FileOptions.SequentialScan);
-        using var output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None,
             1 << 22, FileOptions.SequentialScan);
         try { output.SetLength(input.Length); output.Position = 0; } catch { /* best effort */ }
 
@@ -213,6 +185,9 @@ public static class R24Wav
     }
 
     // ---- helpers -----------------------------------------------------------
+
+    private static IOException ChangedWhileSaving(string path) =>
+        new($"保存している間に、WAV がほかのソフトで書き換えられました。もう一度保存してください。\n{path}");
 
     private static string ReadTag(BinaryReader br) => Encoding.ASCII.GetString(br.ReadBytes(4));
 

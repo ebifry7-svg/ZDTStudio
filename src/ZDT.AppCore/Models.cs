@@ -98,10 +98,12 @@ public sealed class ChannelRow : ObservableObject
     private readonly ChannelView _ch;
     private readonly int _slot;
     private readonly Func<ZdtFile.FaderMode> _currentMix;
+    private readonly Func<bool> _eqFx;
 
-    public ChannelRow(ZdtFile zdt, int slot, Func<ZdtFile.FaderMode> currentMix)
+    public ChannelRow(ZdtFile zdt, int slot, Func<ZdtFile.FaderMode> currentMix, Func<bool> eqFx)
     {
         _zdt = zdt;
+        _eqFx = eqFx;
         _slot = slot;
         _ch = zdt.Channel(slot);
         _currentMix = currentMix;
@@ -117,7 +119,7 @@ public sealed class ChannelRow : ObservableObject
     }
 
     /// <summary>EQ &amp; FX are unavailable at 96 kHz (only pan works) — used to grey out controls.</summary>
-    public bool EqFxAvailable => _zdt.EqFxAvailable;
+    public bool EqFxAvailable => _eqFx();
 
     /// <summary>Slots 8 (9/10) and 9 (11/12) are the stereo pairs that have a USB interface toggle.</summary>
     public bool IsStereo => _slot >= 8;
@@ -195,7 +197,7 @@ public sealed class ChannelRow : ObservableObject
         OnPropertyChanged(nameof(EqEnabled)); OnPropertyChanged(nameof(LowCut));
         OnPropertyChanged(nameof(HiGainDb)); OnPropertyChanged(nameof(MidGainDb)); OnPropertyChanged(nameof(LowGainDb));
         OnPropertyChanged(nameof(FxSend)); OnPropertyChanged(nameof(FxSendDbText)); OnPropertyChanged(nameof(MidFreqIndex));
-        OnPropertyChanged(nameof(UsbEnabled));
+        OnPropertyChanged(nameof(UsbEnabled)); OnPropertyChanged(nameof(EqFxAvailable));
     }
 
     private static string[] BuildMidFreqLabels()

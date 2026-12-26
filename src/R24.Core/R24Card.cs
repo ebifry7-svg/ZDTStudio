@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using ZDT.Shared;
 
 namespace R24.Core;
 
@@ -53,20 +54,19 @@ public static class R24Card
             .ToList();
     }
 
-    /// <summary>The project name the card's SYS\ZOOM.ZDT currently points at, or null if unreadable.</summary>
+    private static bool IsCardPointer(byte[] data) =>
+        data.Length == FileSize && data.AsSpan(0, HeaderText.Length).SequenceEqual(Encoding.ASCII.GetBytes(HeaderText));
+
+    /// <summary>The project name the card's SYS\ZOOM.ZDT currently points at, or null if there is none or it is not one. Throws when it cannot be read.</summary>
     public static string? ReadSelectedName(string cardRoot)
     {
         string p = Path.Combine(cardRoot, SysDir, ZoomZdtName);
         if (!File.Exists(p)) return null;
-        try
-        {
-            var b = File.ReadAllBytes(p);
-            if (b.Length < NameOffset + 1) return null;
-            int end = NameOffset;
-            while (end < b.Length && b[end] != 0) end++;
-            return Sjis.GetString(b, NameOffset, end - NameOffset);
-        }
-        catch { return null; }
+        var b = File.ReadAllBytes(p);
+        if (!IsCardPointer(b)) return null;
+        int end = NameOffset;
+        while (end < b.Length && b[end] != 0) end++;
+        return Sjis.GetString(b, NameOffset, end - NameOffset);
     }
 
     /// <summary>The 0-based index the R24 would assign to <paramref name="projectName"/> on this card,
@@ -80,28 +80,54 @@ public static class R24Card
     }
 
     /// <summary>
+    /// Bring SYS\ZOOM.ZDT up to date if the folder sits at &lt;card&gt;\PROJECT\&lt;name&gt;: select that project
+    /// (<paramref name="was"/> null), or keep the selected one selected, whose number (alphabetical) shifts when
+    /// a project is added or renamed.
+    /// </summary>
+    /// <param name="was">The name the project had before a rename; empty when it is new.</param>
+    public static void UpdateFor(string projectFolder, string? was)
+    {
+        var folder = new DirectoryInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectFolder)));
+        if (folder.Parent is not { Parent: { } root } parent || !string.Equals(parent.Name, ProjectDir, StringComparison.OrdinalIgnoreCase)) return;
+        string? select = folder.Name;
+        if (was != null)
+        {
+            select = ReadSelectedName(root.FullName);
+            if (was != "" && string.Equals(select, was, StringComparison.OrdinalIgnoreCase)) select = folder.Name;
+            else if (select != null && IndexOf(root.FullName, select) < 0) select = null; // was wrong before
+        }
+        if (select != null) WriteCardPointer(root.FullName, select);
+    }
+
+    /// <summary>
     /// Write <c>SYS\ZOOM.ZDT</c> under <paramref name="cardRoot"/> pointing at
-    /// <paramref name="selectedProjectName"/> (which must exist under PROJECT\). Non-destructive:
-    /// starts from the embedded template and patches only the index and name fields.
+    /// <paramref name="selectedProjectName"/> (which must exist under PROJECT\). Non-destructive: patches
+    /// only the index and name fields of the file that is there, or of the embedded template when there is
+    /// none. Throws, and leaves the file alone, when that is not one we know.
     /// </summary>
     public static void WriteCardPointer(string cardRoot, string selectedProjectName)
     {
-        var data = BuildCardPointer(cardRoot, selectedProjectName);
-        string sysDir = Path.Combine(cardRoot, SysDir);
+        string sysDir = Path.Combine(cardRoot, SysDir), path = Path.Combine(sysDir, ZoomZdtName);
+        byte[]? current = File.Exists(path) ? File.ReadAllBytes(path) : null;
+        if (current != null && !IsCardPointer(current))
+            throw new InvalidDataException($"R24 のカードの情報ではないようなので、書き換えていません。\n{path}");
+        var data = BuildCardPointer(cardRoot, selectedProjectName, current);
+        if (current != null && data.AsSpan().SequenceEqual(current)) return;
         Directory.CreateDirectory(sysDir);
-        File.WriteAllBytes(Path.Combine(sysDir, ZoomZdtName), data);
+        WorkFile.WriteBytes(path, data, overwrite: true);
     }
 
     /// <summary>Build the 144-byte SYS\ZOOM.ZDT contents pointing at <paramref name="selectedProjectName"/>
     /// (must exist under PROJECT\), without writing to disk.</summary>
-    public static byte[] BuildCardPointer(string cardRoot, string selectedProjectName)
+    /// <param name="current">The file to patch; null for the embedded template.</param>
+    public static byte[] BuildCardPointer(string cardRoot, string selectedProjectName, byte[]? current = null)
     {
         int index = IndexOf(cardRoot, selectedProjectName);
         if (index < 0)
             throw new InvalidOperationException(
                 $"プロジェクト '{selectedProjectName}' が {Path.Combine(cardRoot, ProjectDir)} に見つかりません。");
 
-        var data = LoadTemplate();
+        var data = (byte[]?)current?.Clone() ?? LoadTemplate();
 
         // index (u32 LE)
         BitConverter.GetBytes(index).CopyTo(data, IndexOffset);

@@ -16,6 +16,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\*.cs" LinkBase="Shared" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\L12.Core\L12.Core.csproj" />
     <ProjectReference Include="..\R24.Core\R24.Core.csproj" />
   </ItemGroup>

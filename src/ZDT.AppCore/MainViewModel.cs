@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using L12.Core;
+using ZDT.Shared;
 
 namespace L12.App;
 
@@ -212,10 +213,77 @@ public sealed class MainViewModel : ObservableObject
         return !_project.Zdt.ToBytes().AsSpan().SequenceEqual(_savedZdt);
     }
 
-    /// <summary>Close the project without saving: the user chose to discard its changes.</summary>
+    /// <summary>Keeps other windows from opening the project's folder. Null without a project, and while the user is elsewhere.</summary>
+    private OpenFolder? _folder;
+
+    /// <summary>
+    /// Hold a folder whose project is to replace the current one. The current one's own hold passes on when it
+    /// is the same folder. Throws when another window has it.
+    /// </summary>
+    private OpenFolder HoldNext(string folder)
+    {
+        if (_folder?.Covers(folder) != true) return OpenFolder.Take(folder);
+        var same = _folder;
+        _folder = null; // or closing the project would let go of it
+        return same;
+    }
+
+    /// <summary>What was held for nothing goes back: to the project if that is still the one open, else free.</summary>
+    private void DropNext(OpenFolder? next)
+    {
+        if (next == null) return;
+        if (_project != null && _folder == null && next.Covers(_project.FolderPath)) _folder = next;
+        else next.Dispose();
+    }
+
+    /// <summary>The project has moved to the folder held in <paramref name="next"/> (null: it is the same one).</summary>
+    private void MoveHold(ref OpenFolder? next)
+    {
+        if (next == null) return;
+        _folder?.Dispose();
+        (_folder, next) = (next, null);
+    }
+
+    public void LetGoOfFolder()
+    {
+        _folder?.Dispose();
+        _folder = null;
+    }
+
+    public void TakeFolderBack()
+    {
+        if (_project == null || _folder != null) return;
+        try { _folder = OpenFolder.Take(_project.FolderPath); }
+        catch (InvalidOperationException ex)
+        {
+            CloseProject();
+            _dlg.Show(ex.Message, "別の画面で開いています", DialogKind.Information);
+            return;
+        }
+        // Another window may have saved there meanwhile: go on from that. (Nothing is unsaved here, see LeaveCurrent.)
+        if (HasUnsavedChanges() || !_project.IsOutdated()) return;
+        string folder = _project.FolderPath;
+        if (DeviceDetect.FromFolder(folder) == DeviceKind.R24)
+        {
+            // Not OpenPath: that goes to the other view, whose own project may have been exchanged as well.
+            CloseProject();
+            Status = $"開いていたプロジェクトの場所が、別の機種のプロジェクトに替わっていたため、閉じました: {folder}";
+            return;
+        }
+        OpenPath(folder);
+    }
+
+    /// <summary>
+    /// Close the project without saving: the user chose to discard its changes. That includes track swaps,
+    /// whose files have moved already.
+    /// </summary>
     public void CloseProject()
     {
+        StopPreview(); // it holds the WAV open
+        if (_project?.Discard() is { } warning)
+            _dlg.Show(warning, "破棄したプロジェクトの確認", DialogKind.Warning);
         _project = null;
+        LetGoOfFolder(); // not before the files are back in place
         _savedZdt = null;
         BindProject();
         SelectedChannel = null;
@@ -324,7 +392,8 @@ public sealed class MainViewModel : ObservableObject
 
         // Renaming is a modification too — don't let it slip past the protect guard.
         bool onDiskProtected = false;
-        try { onDiskProtected = ZdtFile.Load(Path.Combine(_project.FolderPath, DeviceDetect.ZdtName)).Protected; } catch { }
+        if (_project.IsSaved) // else what is there is not ours
+            try { onDiskProtected = ZdtFile.Load(Path.Combine(_project.FolderPath, DeviceDetect.ZdtName)).Protected; } catch { }
         if (onDiskProtected &&
             !_dlg.Ask("⚠ このプロジェクトはプロテクト（保護）されています。\n名前を変更してもよろしいですか？", "プロテクト確認", DialogKind.Warning))
             return;
@@ -347,22 +416,27 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
+        OpenFolder? next = null;
         try
         {
             StopPreview();
-            _project.RequireOnDisk();
-            if (Directory.Exists(_project.FolderPath))
+            _project.RequireOnDisk(forRename: true);
+            if (_folder?.Covers(newFolder) != true) next = OpenFolder.Take(newFolder);
+            bool saved = _project.IsSaved; // before that, a folder found there is someone else's
+            if (saved && Directory.Exists(_project.FolderPath))
                 Directory.Move(_project.FolderPath, newFolder);
             _project.RenameFolderTo(newFolder); // re-point the project AND each track's file path
+            MoveHold(ref next);
             FolderPath = newFolder;
             OnPropertyChanged(nameof(ProjectName));
-            Shell?.RememberRecent(newFolder, DeviceKind.L12, replaces: Path.Combine(parent.FullName, current));
+            if (saved) Shell?.RememberRecent(newFolder, DeviceKind.L12, replaces: Path.Combine(parent.FullName, current));
             Status = $"プロジェクト名を変更しました: {newName}";
         }
         catch (Exception ex)
         {
             _dlg.Show(ex.Message, "名前の変更エラー", DialogKind.Error);
         }
+        finally { next?.Dispose(); }
     }
 
     // ---- commands ----------------------------------------------------------
@@ -384,6 +458,15 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
+        OpenFolder next;
+        try { next = HoldNext(folder); }
+        catch (InvalidOperationException ex)
+        {
+            _dlg.Show(ex.Message, "別の画面で開いています", DialogKind.Warning);
+            return;
+        }
+        CloseProject();
+        _folder = next;
         _project = L12Project.CreateNew(folder, answer.SampleRateHz);
         BindProject();
         _savedZdt = null; // brand-new project is unsaved
@@ -414,21 +497,28 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
+        OpenFolder? next = null;
         try
         {
+            next = HoldNext(folder);
+            L12Project.Load(folder);            // one that cannot be opened leaves the current one alone
+            CloseProject();                     // may rename files, in this very folder when it is reopened
             _project = L12Project.Load(folder);
+            (_folder, next) = (next, null);
             BindProject();
             _savedZdt = _project.ZdtOnDisk;
             int present = Tracks.Count(t => t.IsPresent);
             Status = $"読み込みました: {present} トラック。";
             Shell?.RememberRecent(folder, DeviceKind.L12);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            _dlg.Show("このフォルダを L-12 プロジェクトとして開けませんでした。\n" +
+            // InvalidOperationException: another window has it open, or is saving it.
+            _dlg.Show(ex is InvalidOperationException ? ex.Message : "このフォルダを L-12 プロジェクトとして開けませんでした。\n" +
                 "プロジェクトのフォルダを選んでいるか、ご確認ください。", "開けませんでした", DialogKind.Information);
             return;
         }
+        finally { DropNext(next); }
 
         // Audio no track shows is easy to lose for good, so say it is there and how to get it back.
         IReadOnlyList<string> leftover;
@@ -438,6 +528,7 @@ public sealed class MainViewModel : ObservableObject
                 "削除予定のまま保存しなかったトラックか、途中で失敗した保存や入れ替えの音声です。\n\n" +
                 string.Join("\n", leftover) + "\n\n" +
                 "戻すには、エクスプローラーからトラックへドラッグして取り込んでください。\n" +
+                "名前が .tmp で終わるものは、書き込みの途中で切れていることがあります。\n" +
                 "不要なら、エクスプローラーで削除してください（このツールは削除しません）。",
                 "残っている音声ファイル", DialogKind.Information);
     }
@@ -454,7 +545,6 @@ public sealed class MainViewModel : ObservableObject
             _project.ImportTrack(slot, wav);
             if (PreviewSlot == slot) StopPreview(); // it was playing the file this one replaces
             RefreshTrack(slot);
-            UpdateSampleRate(); // bit depth may become known from the imported WAV
             Status = $"Track {ZdtFile.TrackLabels[slot]} に取り込み予定: {Path.GetFileName(wav)}（保存で確定）";
         }
         catch (Exception ex)
@@ -486,9 +576,7 @@ public sealed class MainViewModel : ObservableObject
         {
             StopPreview();
             _project.SwapTracks(srcSlot, destSlot);
-            foreach (var t in Tracks) t.Refresh();
-            Channels[srcSlot].RefreshAll();
-            Channels[destSlot].RefreshAll();
+            RefreshAllTracks(); // that may have read a header anew
             Status = $"Track {ta.Label} と {tb.Label} を入れ替えました（保存で確定）。";
         }
         catch (Exception ex)
@@ -504,9 +592,14 @@ public sealed class MainViewModel : ObservableObject
         if (!tr.Present) return;
         if (!_dlg.Ask($"Track {tr.Label} を削除しますか？（保存時にファイルも削除されます）", "確認", DialogKind.Question)) return;
         if (PreviewSlot == slot) StopPreview();
-        _project.RemoveTrack(slot);
+        try { _project.RemoveTrack(slot); }
+        catch (InvalidOperationException ex) // the file is no longer the one shown
+        {
+            RefreshTrack(slot);
+            _dlg.Show(ex.Message, "削除の確認", DialogKind.Warning);
+            return;
+        }
         RefreshTrack(slot);
-        UpdateSampleRate(); // bit depth may revert to unknown/default when tracks change
         Status = $"Track {tr.Label} を削除予定にしました（保存で確定）。";
     }
 
@@ -528,7 +621,7 @@ public sealed class MainViewModel : ObservableObject
             try { onDiskProtected = ZdtFile.Load(zdtPath).Protected; } catch { }
             if (onDiskProtected &&
                 !_dlg.Ask("⚠ 保存先のプロジェクトはプロテクト（保護）されています。\n" +
-                    "上書きすると保護された状態が失われます。\n\n本当に上書きしますか？", "プロテクト確認", DialogKind.Warning))
+                    (_project.Zdt.Protected ? "保護されたまま、中身だけが上書きされます。" : "上書きすると保護された状態が失われます。") + "\n\n本当に上書きしますか？", "プロテクト確認", DialogKind.Warning))
                 return false;
         }
 
@@ -548,17 +641,19 @@ public sealed class MainViewModel : ObservableObject
         ProgressEta = "";
         try
         {
-            var report = await Task.Run(() => _project.Save(MakeProgress()));
+            var progress = MakeProgress(); // here, on the UI thread: that is where it reports to
+            var report = await Task.Run(() => _project.Save(progress));
             FolderPath = _project.FolderPath;
-            foreach (var t in Tracks) t.Refresh();
-            UpdateSampleRate();
+            RefreshAllTracks();
             _savedZdt = _project.ZdtOnDisk;
             Status = $"保存しました → {_project.FolderPath}  [{report}]";
             Shell?.RememberRecent(_project.FolderPath, DeviceKind.L12);
+            TellWhatIsLeft(report);
             return true;
         }
         catch (Exception ex)
         {
+            RefreshAllTracks(); // what it has found out about the WAVs
             _dlg.Show(ex.Message, "保存エラー", DialogKind.Error);
             return false;
         }
@@ -566,6 +661,26 @@ public sealed class MainViewModel : ObservableObject
         {
             IsBusy = false;
         }
+    }
+
+    /// <summary>EQ &amp; FX are unavailable at 96 kHz.</summary>
+    public bool EqFxAvailable => _project?.EqFxAvailable ?? true;
+
+    private void TellWhatIsLeft(SaveReport report, bool savedAs = false)
+    {
+        if (report.Kept.Count > 0)
+            _dlg.Show("次の音声ファイルは、プロジェクトを開いている間にほかのソフトなどが書き込んだものか、" +
+                "ヘッダの長さより多くのデータが入っているものなので、削除や上書きをせずに残しました。\n\n" + string.Join("\n", report.Kept.Select(Path.GetFileName)) + "\n\n" +
+                "使う場合は、エクスプローラーからトラックへドラッグして取り込んでください。\n" +
+                "不要なら、エクスプローラーで削除してください。", "残した音声ファイル", DialogKind.Information);
+        if (report.Appeared.Count > 0)
+            _dlg.Show("空きトラックに、プロジェクトを開いたあとで追加された音声ファイルがあります。\n\n" + string.Join("\n", report.Appeared) + "\n\n" +
+                "ファイルはそのまま残しましたが、この画面のトラックには入っていません（「名前を付けて保存」でもコピーしていません）。\n" +
+                "使う場合は、" + (savedAs ? "元のプロジェクト" : "プロジェクト") + "を開き直してください。", "追加されていた音声ファイル", DialogKind.Information);
+        if (report.Unfinished.Count > 0)
+            _dlg.Show("保存は完了しましたが、次の後始末ができませんでした。\n\n" + string.Join("\n", report.Unfinished) + "\n\n" +
+                "ほかのソフトがファイルを開いている場合は、閉じてから、もう一度保存してください。残った分だけをやり直します。",
+                "保存の後始末", DialogKind.Warning);
     }
 
     /// <summary>Save As: rename/copy the loaded project into a new folder as a separate project.</summary>
@@ -596,24 +711,31 @@ public sealed class MainViewModel : ObservableObject
         ProgressValue = 0;
         ProgressText = "名前を付けて保存を開始…";
         ProgressEta = "";
+        OpenFolder? next = null;
         try
         {
-            var report = await Task.Run(() => _project.SaveAs(folder, MakeProgress()));
+            if (_folder?.Covers(folder) != true) next = OpenFolder.Take(folder);
+            var progress = MakeProgress();
+            var report = await Task.Run(() => _project.SaveAs(folder, progress));
+            MoveHold(ref next);
             FolderPath = _project.FolderPath;
             _bankWarnShown = true; // already handled above for this location
-            foreach (var t in Tracks) t.Refresh();
+            RefreshAllTracks();
             _savedZdt = _project.ZdtOnDisk;
             Status = $"名前を付けて保存しました → {_project.FolderPath}  [{report}]";
             Shell?.RememberRecent(_project.FolderPath, DeviceKind.L12);
+            TellWhatIsLeft(report, savedAs: true);
             if (report.OriginalWarning != null)
                 _dlg.Show(report.OriginalWarning, "元のプロジェクトの確認", DialogKind.Warning);
         }
         catch (Exception ex)
         {
+            RefreshAllTracks(); // what it has found out about the WAVs
             _dlg.Show(ex.Message, "保存エラー", DialogKind.Error);
         }
         finally
         {
+            next?.Dispose();
             IsBusy = false;
         }
     }
@@ -629,7 +751,7 @@ public sealed class MainViewModel : ObservableObject
         if (_project == null) { HasProject = false; return; }
 
         for (int i = 0; i < ZdtFile.TrackCount; i++)
-            Channels.Add(new ChannelRow(_project.Zdt, i, () => _selectedMix));
+            Channels.Add(new ChannelRow(_project.Zdt, i, () => _selectedMix, () => EqFxAvailable));
         foreach (var tr in _project.Tracks)
             Tracks.Add(new TrackRow(tr) { Channel = Channels[tr.Slot] });
         SelectedChannel = Channels.Count > 0 ? Channels[0] : null;
@@ -645,28 +767,47 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(IsProtected));
     }
 
-    private void RefreshTrack(int slot) => Tracks.First(t => t.Slot == slot).Refresh();
+    private void RefreshTrack(int slot)
+    {
+        Tracks.First(t => t.Slot == slot).Refresh();
+        foreach (var c in Channels) c.RefreshAll(); // the rate goes by the tracks, and with it whether there are EQ and FX
+        UpdateSampleRate();
+    }
+
+    /// <summary>A save can settle the sample rate by the audio, and with it whether there are EQ and FX.</summary>
+    private void RefreshAllTracks()
+    {
+        foreach (var t in Tracks) t.Refresh();
+        foreach (var c in Channels) c.RefreshAll();
+        UpdateSampleRate();
+    }
 
     private void UpdateSampleRate()
     {
         if (_project == null) return;
-        string khz = $"{_project.Zdt.SampleRateHz / 1000.0:0.0} kHz";
+        string khz = $"{_project.SampleRateHz / 1000.0:0.0} kHz";
         SampleRateText =
             _project.HasMixedBitDepth ? $"{khz} / 16・24 bit 混在"
             : _project.BitDepth is int bits ? $"{khz} / {bits} bit"
             : khz;
+        OnPropertyChanged(nameof(EqFxAvailable));
     }
 
     /// <summary>Drag-and-drop entry point from the view.</summary>
     public void DropFilesOnTrack(int slot, string[] files)
     {
         if (_project == null || IsBusy || files.Length == 0) return;
+        if (files.Length > 1)
+        {
+            _dlg.Show($"1つのトラックに取り込める WAV は1つです（{files.Length} 個ドロップされました）。何も取り込んでいません。\n\n" +
+                "1つずつ、取り込むトラックへドロップしてください。", "取り込み", DialogKind.Information);
+            return;
+        }
         try
         {
             _project.ImportTrack(slot, files[0]);
             if (PreviewSlot == slot) StopPreview();
             RefreshTrack(slot);
-            UpdateSampleRate(); // bit depth may become known from the imported WAV
             Status = $"Track {ZdtFile.TrackLabels[slot]} に取り込み予定: {Path.GetFileName(files[0])}（保存で確定）";
         }
         catch (Exception ex)

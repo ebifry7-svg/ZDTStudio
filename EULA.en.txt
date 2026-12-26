@@ -92,5 +92,5 @@ over the Author's place of residence, as the court of first instance.
 
 ------------------------------------------------------------------------
  Distribution page: https://tools.x0.com/zdtstudio
- ZDT Studio 1.1.4
+ ZDT Studio 1.1.5
 ------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 using System.IO;
 using R24.Core;
+using ZDT.Shared;
 
 namespace L12.App;
 
@@ -75,7 +76,7 @@ public sealed class R24TrackRow : ObservableObject
         get
         {
             if (_t.IsStereoRightHalf) return $"Stereo {_t.Number - 1}/{_t.Number} (R)";
-            string kind = _t.Present ? (_t.IsStereo ? "Stereo" : "Mono")
+            string kind = _t.Present ? (_t.Info == null ? "Unknown" : _t.IsStereo ? "Stereo" : "Mono")
                                      : _t.IsMissing ? "Missing"
                                      : _t.IsOddNumber ? "Empty (Mono/Stereo)" : "Empty (Mono)";
             return _t.IsLoop ? $"{kind} · LOOP" : kind;
@@ -353,6 +354,8 @@ public sealed class R24MainViewModel : ObservableObject
         }
 
         _project.PointClickAt(row.Index);
+        RefreshAllRows(); // that may have read a header anew
+        row = Row(zdt.ClickTrackIndex) ?? row; // and found the track to be the right side of a pair
         // Keep an already-active project mode; otherwise restore the loaded one, else the default.
         if (!zdt.ClickModeIsActive)
             zdt.ClickMode = _loadedClickMode ?? R24ZdtFile.ClickModeDefault;
@@ -401,10 +404,10 @@ public sealed class R24MainViewModel : ObservableObject
     /// named like a click is taken to be meant for it.
     /// </summary>
     /// <param name="wasEmpty"><see cref="R24Project.HasEmptyClickSlot"/> from before the slot was filled.</param>
-    private void AskAboutClickSlot(int index, bool wasEmpty)
+    private void AskAboutClickSlot(int index, bool wasEmpty, bool byName = true)
     {
         if (!wasEmpty || !_project!.IsOnClickSlot(index) || Row(index) is not { } row) return;
-        if (!R24Project.LooksLikeClick(row.RecordedName) &&
+        if (!(byName && R24Project.LooksLikeClick(row.RecordedName)) &&
             _dlg.Ask($"TRACK {TrackLabel(row)} は、このプロジェクトでクリック用に指定されているトラックです。\n" +
                 $"このままでは '{row.RecordedName}' がクリックの音として鳴ります。\n\n" +
                 "クリックの指定を解除しますか？\n（「いいえ」= このWAVをクリックとして使う）", "クリック用のトラック", DialogKind.Question))
@@ -416,9 +419,16 @@ public sealed class R24MainViewModel : ObservableObject
 
     private static string TrackLabel(R24TrackRow r) => r.IsStereo ? $"{r.Number}/{r.Number + 1}" : r.Number.ToString();
 
-    /// <summary>0-based index the click is currently (actively) routed to, or -1 (mode inactive / decode fails).</summary>
-    private int ClickTrackIndexIfActive() =>
-        _project != null && _project.Zdt.ClickModeIsActive ? _project.Zdt.ClickTrackIndex : -1;
+    /// <summary>
+    /// 0-based index the click is currently (actively) routed to, or -1 (mode inactive / decode fails). For one on
+    /// the right side of a pair, the pair: that has the mark and the button.
+    /// </summary>
+    private int ClickTrackIndexIfActive()
+    {
+        if (_project == null || !_project.Zdt.ClickModeIsActive) return -1;
+        int i = _project.Zdt.ClickTrackIndex;
+        return i > 0 && _project.TrackAt(i).IsStereoRightHalf ? i - 1 : i;
+    }
 
     /// <summary>
     /// Mark the click row: active mode (0x26F0 ∈ {1,2,3}) AND the 0x26FC-designated track actually holds
@@ -452,16 +462,80 @@ public sealed class R24MainViewModel : ObservableObject
     public bool HasUnsavedChanges()
     {
         if (_project == null) return false;
-        if (_project.HasPendingFileChanges) return true;
+        if (_project.HasPendingFileChanges || _pointerPending) return true;
         if (_savedZdt == null) return true; // brand-new project not yet saved
         return !_project.Zdt.ToBytes().AsSpan().SequenceEqual(_savedZdt);
+    }
+
+    /// <summary>Keeps other windows from opening the project's folder. Null without a project, and while the user is elsewhere.</summary>
+    private OpenFolder? _folder;
+
+    /// <summary>
+    /// Hold a folder whose project is to replace the current one. The current one's own hold passes on when it
+    /// is the same folder. Throws when another window has it.
+    /// </summary>
+    private OpenFolder HoldNext(string folder)
+    {
+        if (_folder?.Covers(folder) != true) return OpenFolder.Take(folder);
+        var same = _folder;
+        _folder = null; // or closing the project would let go of it
+        return same;
+    }
+
+    /// <summary>What was held for nothing goes back: to the project if that is still the one open, else free.</summary>
+    private void DropNext(OpenFolder? next)
+    {
+        if (next == null) return;
+        if (_project != null && _folder == null && next.Covers(_project.FolderPath)) _folder = next;
+        else next.Dispose();
+    }
+
+    /// <summary>The project has moved to the folder held in <paramref name="next"/> (null: it is the same one).</summary>
+    private void MoveHold(ref OpenFolder? next)
+    {
+        if (next == null) return;
+        _folder?.Dispose();
+        (_folder, next) = (next, null);
+    }
+
+    public void LetGoOfFolder()
+    {
+        _folder?.Dispose();
+        _folder = null;
+    }
+
+    public void TakeFolderBack()
+    {
+        if (_project == null || _folder != null) return;
+        try { _folder = OpenFolder.Take(_project.FolderPath); }
+        catch (InvalidOperationException ex)
+        {
+            CloseProject();
+            _dlg.Show(ex.Message, "別の画面で開いています", DialogKind.Information);
+            return;
+        }
+        // Another window may have saved there meanwhile: go on from that. (Nothing is unsaved here, see LeaveCurrent.)
+        if (HasUnsavedChanges() || !_project.IsOutdated()) return;
+        string folder = _project.FolderPath;
+        if (DeviceDetect.FromFolder(folder) == DeviceKind.L12)
+        {
+            // Not OpenPath: that goes to the other view, whose own project may have been exchanged as well.
+            CloseProject();
+            Status = $"開いていたプロジェクトの場所が、別の機種のプロジェクトに替わっていたため、閉じました: {folder}";
+            return;
+        }
+        OpenPath(folder);
     }
 
     /// <summary>Close the project without saving: the user chose to discard its changes.</summary>
     public void CloseProject()
     {
         StopPreview();
+        if (_project?.Discard() is { } warning)
+            _dlg.Show(warning, "破棄したプロジェクトの確認", DialogKind.Warning);
         _project = null;
+        LetGoOfFolder(); // not before the files are back in place
+        _pointerPending = false;
         _savedZdt = null;
         BindProject();
         FolderPath = "";
@@ -544,7 +618,15 @@ public sealed class R24MainViewModel : ObservableObject
                 "PC 上で作成し、あとで PROJECT フォルダの中へ移動する場合は問題ありません。", "作成先の確認", DialogKind.Information);
         }
 
-        StopPreview();
+        OpenFolder next;
+        try { next = HoldNext(folder); }
+        catch (InvalidOperationException ex)
+        {
+            _dlg.Show(ex.Message, "別の画面で開いています", DialogKind.Warning);
+            return;
+        }
+        CloseProject();
+        _folder = next;
         _project = R24Project.CreateNew(folder, answer.SampleRateHz);
         _isNewProject = true;
         BindProject();
@@ -570,7 +652,8 @@ public sealed class R24MainViewModel : ObservableObject
 
         // Renaming is a modification too — don't let it slip past the protect guard.
         bool onDiskProtected = false;
-        try { onDiskProtected = R24ZdtFile.Load(Path.Combine(_project.FolderPath, R24Project.ZdtName)).Protected; } catch { }
+        if (_project.IsSaved) // else what is there is not ours
+            try { onDiskProtected = R24ZdtFile.Load(Path.Combine(_project.FolderPath, R24Project.ZdtName)).Protected; } catch { }
         if (onDiskProtected &&
             !_dlg.Ask("⚠ このプロジェクトはプロテクト（保護）されています。\n名前を変更してもよろしいですか？", "プロテクトの確認", DialogKind.Warning))
             return;
@@ -593,39 +676,36 @@ public sealed class R24MainViewModel : ObservableObject
             return;
         }
 
+        OpenFolder? next = null;
         try
         {
             StopPreview();
-            _project.RequireOnDisk();
-            if (Directory.Exists(_project.FolderPath))
+            _project.RequireOnDisk(forRename: true);
+            if (_folder?.Covers(newFolder) != true) next = OpenFolder.Take(newFolder);
+            bool saved = _project.IsSaved; // before that, a folder found there is someone else's
+            if (saved && Directory.Exists(_project.FolderPath))
                 Directory.Move(_project.FolderPath, newFolder);
-            _project.RenameFolderTo(newFolder); // re-point the project AND each track's AUDIO path
+            bool infoToo = _project.RenameFolderTo(newFolder); // re-point the project AND each track's AUDIO path
+            MoveHold(ref next);
             FolderPath = newFolder;
             ProjectName = newName;
-            FixCardPointerAfterRename(parent, current, newName);
-            Shell?.RememberRecent(newFolder, DeviceKind.R24, replaces: Path.Combine(parent.FullName, current));
+            if (saved)
+            {
+                if (!_pointerPending) (_pointerPending, _pointerWas) = (true, current);
+                UpdateCardPointer();
+                Shell?.RememberRecent(newFolder, DeviceKind.R24, replaces: Path.Combine(parent.FullName, current));
+            }
             Status = $"プロジェクト名を変更しました: {newName}";
+            if (!infoToo)
+                _dlg.Show("プロジェクト名は変更しましたが、AUDIO\\PRJINFO.TXT（トラックの一覧）の中の名前を書き換えられませんでした。\n\n" +
+                    "ほかのソフトがこのファイルを開いている場合や、ファイルが読み取り専用の場合は、それを直してから保存してください。保存のときに書き換えます。",
+                    "名前の変更の後始末", DialogKind.Warning);
         }
         catch (Exception ex)
         {
             _dlg.Show(ex.Message, "名前の変更エラー", DialogKind.Error);
         }
-    }
-
-    /// <summary>After a folder rename under PROJECT\, keep SYS\ZOOM.ZDT pointing at the right project
-    /// (its stored alphabetical index shifts when folder names change).</summary>
-    private void FixCardPointerAfterRename(DirectoryInfo parent, string oldName, string newName)
-    {
-        try
-        {
-            if (!string.Equals(parent.Name, R24Card.ProjectDir, StringComparison.OrdinalIgnoreCase)) return;
-            string cardRoot = parent.Parent!.FullName;
-            string? selected = R24Card.ReadSelectedName(cardRoot);
-            if (selected == null) return;
-            string keep = string.Equals(selected, oldName, StringComparison.OrdinalIgnoreCase) ? newName : selected;
-            R24Card.WriteCardPointer(cardRoot, keep);
-        }
-        catch { /* best effort */ }
+        finally { next?.Dispose(); }
     }
 
     public void OpenPath(string folder)
@@ -639,10 +719,14 @@ public sealed class R24MainViewModel : ObservableObject
             return;
         }
 
+        OpenFolder? next = null;
         try
         {
-            StopPreview();
+            next = HoldNext(folder);
+            R24Project.Load(folder);            // one that cannot be opened leaves the current one alone
+            CloseProject();
             _project = R24Project.Load(folder);
+            (_folder, next) = (next, null);
             _isNewProject = false;
             BindProject();
             _savedZdt = _project.ZdtOnDisk;
@@ -652,11 +736,13 @@ public sealed class R24MainViewModel : ObservableObject
                      (missing.Count > 0 ? $"（WAVが見つからないトラック: {string.Join(", ", missing)}）" : "");
             Shell?.RememberRecent(folder, DeviceKind.R24);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            _dlg.Show("このフォルダを R24 プロジェクトとして開けませんでした。\n" +
+            // InvalidOperationException: another window has it open, or is saving it.
+            _dlg.Show(ex is InvalidOperationException ? ex.Message : "このフォルダを R24 プロジェクトとして開けませんでした。\n" +
                 "プロジェクトのフォルダを選んでいるか、ご確認ください。", "開けませんでした", DialogKind.Information);
         }
+        finally { DropNext(next); }
     }
 
     private void BindProject()
@@ -730,6 +816,7 @@ public sealed class R24MainViewModel : ObservableObject
         }
         catch (R24InvalidWavNameException ex)
         {
+            RefreshAllRows(); // that may have read a header anew
             // The name is unusable on the device, but the audio is fine — offer a name we can write
             // rather than turning the user away. See R24Project.ValidateWavFileName.
             string? chosen = _dlg.AskWavName(new WavNameRequest(ex.SourcePath, ex.Message,
@@ -743,11 +830,13 @@ public sealed class R24MainViewModel : ObservableObject
             }
             catch (Exception inner)
             {
+                RefreshAllRows(); // that may have read a header anew
                 _dlg.Show(inner.Message, "取り込みエラー", DialogKind.Warning);
             }
         }
         catch (Exception ex)
         {
+            RefreshAllRows(); // that may have read a header anew
             _dlg.Show(ex.Message, "取り込みエラー", DialogKind.Warning);
         }
     }
@@ -776,6 +865,7 @@ public sealed class R24MainViewModel : ObservableObject
         if (_project == null || IsBusy || files.Length == 0) return;
 
         var plan = _project.PlanBulkImport(files);
+        RefreshAllRows(); // that may have read a header anew
         if (!plan.CanApply)
         {
             string why = plan.Errors.Count > 0
@@ -795,13 +885,27 @@ public sealed class R24MainViewModel : ObservableObject
         bool clickIsStereo = plan.Click?.IsStereo ?? false;
         // Build the plan the dialog opens with for that same slot, so what it lists is what its
         // dropdown says. (If the other files don't fit that way, the first plan stands.)
-        if (plan.Click != null && _project.PlanBulkImport(files, _project.SuggestedClickSlot(clickIsStereo)) is { CanApply: true } suggested)
+        // From here on for the files found now: one put into the folder meanwhile could be another click.
+        var found = plan.Files;
+        var skipped = plan.Skipped;
+        R24BulkImportPlan Again(int? slot)
+        {
+            var again = _project.PlanBulkImport(found, slot);
+            if (again.Errors.Count == 0 && again.Click?.IsStereo != clickIsStereo) // the slots offered are for the other kind
+                again.Errors.Add("クリックの WAV が、確認している間に変わりました。キャンセルして、もう一度取り込んでください。");
+            return again;
+        }
+        if (plan.Click != null && Again(_project.SuggestedClickSlot(clickIsStereo)) is { CanApply: true } suggested)
+        {
             plan = suggested;
+            plan.Skipped.Clear();
+            plan.Skipped.AddRange(skipped);
+        }
         int? existingClickTrack = _project.Zdt.ClickTrackIndex >= 0 && _project.Zdt.ClickModeIsActive
             ? _project.Zdt.ClickTrackIndex + 1
             : null;
         var answer = _dlg.AskBulkImport(new BulkImportRequest(plan,
-            slot => _project.PlanBulkImport(files, slot),
+            Again,
             _project.FreeSlotsFor(clickIsStereo),
             plan.Click?.TrackIndex,
             existingClickTrack));
@@ -840,8 +944,8 @@ public sealed class R24MainViewModel : ObservableObject
         }
 
         RefreshAllRows();
-        if (plan.Items.FirstOrDefault(i => !i.IsClick && _project.IsOnClickSlot(i.TrackIndex)) is { } onClick)
-            AskAboutClickSlot(onClick.TrackIndex, clickSlotEmpty);
+        if (plan.Items.FirstOrDefault(i => !(i.IsClick && answer.EnableClick) && _project.IsOnClickSlot(i.TrackIndex)) is { } onClick)
+            AskAboutClickSlot(onClick.TrackIndex, clickSlotEmpty, byName: false); // the dialog had a box for the click
         int renamed = plan.Items.Count(i => i.Renamed);
         Status = $"{plan.Items.Count} 個のWAVを取り込み予定にしました" +
                  (renamed > 0 ? $"（うち {renamed} 個は同名回避で改名）" : "") +
@@ -857,6 +961,12 @@ public sealed class R24MainViewModel : ObservableObject
         // Unassign keeps the WAV in AUDIO\ as a take (that's how the R24 works). The checkbox is the
         // opt-in escape hatch for actually tidying the folder up.
         bool pendingImport = row.IsPendingImport, canDelete = _project.CanDeleteFile(row.Index);
+        RefreshAllRows(); // that may have read a header anew
+        if (!row.CanRemove)
+        {
+            Status = _project.CheckEditable(row.Index) ?? "";
+            return;
+        }
         string? note = canDelete ? null
             : pendingImport ? "取り込みはまだ保存していないので、予定を取り消して未割り当てにします（取り込み元のファイルはそのままです）。"
             : row.IsMissing ? "割り当てられたWAVは AUDIO フォルダに見つかりません。割り当ての記録だけを消します。"
@@ -866,7 +976,13 @@ public sealed class R24MainViewModel : ObservableObject
         bool deleteFile = answer.Value && canDelete;
 
         if (PreviewSlot == row.Index) StopPreview();
-        _project.RemoveTrack(row.Index, deleteFile);
+        try { _project.RemoveTrack(row.Index, deleteFile); }
+        catch (InvalidOperationException ex) // the file is no longer the one shown
+        {
+            RefreshAllRows();
+            _dlg.Show(ex.Message, "削除の確認", DialogKind.Warning);
+            return;
+        }
         RefreshAllRows();
         Status = pendingImport ? $"TRACK {row.Number:D2} の取り込み予定を取り消し、未割り当てにしました（保存で確定）。"
             : !canDelete ? $"TRACK {row.Number:D2} を解除予定にしました（保存で確定）。"
@@ -878,8 +994,13 @@ public sealed class R24MainViewModel : ObservableObject
     // ---- takes -------------------------------------------------------------
 
     /// <summary>Takes selectable for a row (same-type, existing files, not used by another track).</summary>
-    public IReadOnlyList<R24Take> GetTakes(R24TrackRow row) =>
-        _project?.GetTakes(row.Index) ?? (IReadOnlyList<R24Take>)Array.Empty<R24Take>();
+    public IReadOnlyList<R24Take> GetTakes(R24TrackRow row)
+    {
+        if (_project == null) return Array.Empty<R24Take>();
+        var takes = _project.GetTakes(row.Index);
+        RefreshAllRows(); // that may have read a header anew
+        return takes;
+    }
 
     /// <summary>Context-menu label for a take: name + format/length, so takes are told apart at a glance.</summary>
     public string TakeMenuLabel(R24Take take)
@@ -895,12 +1016,12 @@ public sealed class R24MainViewModel : ObservableObject
     public void SwitchTake(R24TrackRow row, string fileName)
     {
         if (_project == null || IsBusy) return;
-        if (row.IsPresent && string.Equals(row.RecordedName, fileName, StringComparison.OrdinalIgnoreCase)) return; // already current
+        if (row.IsPresent && !row.IsPendingImport && string.Equals(row.RecordedName, fileName, StringComparison.OrdinalIgnoreCase)) return; // already current
         try
         {
             // Taking a WAV that another slot holds empties that slot — the device does this silently,
             // we ask first. One file per track, so there is no way to keep both.
-            var held = _project.TrackUsingFile(fileName, row.Index);
+            var held = _project.TrackHoldingFile(fileName, row.Index);
             if (held != null)
             {
                 bool goAhead = _dlg.AskOkCancel($"'{fileName}' は TRACK {held.Number:D2} に割り当てられています。\n\n" +
@@ -909,12 +1030,14 @@ public sealed class R24MainViewModel : ObservableObject
                 if (!goAhead) return;
             }
 
-            if (PreviewSlot == row.Index) StopPreview();
+            if (PreviewSlot == row.Index || PreviewSlot == held?.Index) StopPreview();
             bool clickSlotEmpty = _project.HasEmptyClickSlot;
+            int click = ClickTrackIndexIfActive();
             _project.AssignTake(row.Index, fileName);
+            bool clickMoved = click != ClickTrackIndexIfActive();
             RefreshAllRows();
             AskAboutClickSlot(row.Index, clickSlotEmpty);
-            Status = $"TRACK {row.Number:D2} のテイクを '{fileName}' に切り替えました（保存で確定）。";
+            Status = $"TRACK {row.Number:D2} のテイクを '{fileName}' に切り替えました{(clickMoved ? "（クリックの割り当ても移しました）" : "")}（保存で確定）。";
         }
         catch (Exception ex)
         {
@@ -932,6 +1055,7 @@ public sealed class R24MainViewModel : ObservableObject
 
         // Check feasibility BEFORE prompting, so an impossible move doesn't pop a pointless dialog.
         var reason = _project.CheckSwap(srcIndex, destIndex);
+        RefreshAllRows(); // that may have read a header anew
         if (reason != null) { Status = reason; return; }
 
         bool move = !(a.IsPresent && b.IsPresent); // one side empty => a move rather than a swap
@@ -1007,7 +1131,7 @@ public sealed class R24MainViewModel : ObservableObject
             try { onDiskProtected = R24ZdtFile.Load(zdtPath).Protected; } catch { }
             if (onDiskProtected &&
                 !_dlg.Ask("⚠ 保存先のプロジェクトはプロテクト（保護）されています。\n" +
-                    "上書きすると保護された状態が失われます。\n\n本当に上書きしますか？", "プロテクトの確認", DialogKind.Warning))
+                    (_project!.Zdt.Protected ? "保護されたまま、中身だけが上書きされます。" : "上書きすると保護された状態が失われます。") + "\n\n本当に上書きしますか？", "プロテクトの確認", DialogKind.Warning))
                 return false;
         }
 
@@ -1032,46 +1156,77 @@ public sealed class R24MainViewModel : ObservableObject
     {
         IsBusy = true;
         ProgressValue = 0; ProgressText = saveAsFolder != null ? "名前を付けて保存を開始…" : "保存を開始…"; ProgressEta = "";
+        OpenFolder? next = null;
         try
         {
+            if (saveAsFolder != null && _folder?.Covers(saveAsFolder) != true) next = OpenFolder.Take(saveAsFolder);
             var progress = MakeProgress();
             var report = await System.Threading.Tasks.Task.Run(() =>
                 saveAsFolder != null ? _project!.SaveAs(saveAsFolder, progress) : _project!.Save(progress));
+            if (saveAsFolder != null) MoveHold(ref next);
 
             FolderPath = _project!.FolderPath;
             ProjectName = Path.GetFileName(FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
             // A new project (incl. save-as) becomes the card's current project; existing edits don't touch SYS.
-            if (_isNewProject || saveAsFolder != null) TryWriteCardPointer();
+            if (_isNewProject || saveAsFolder != null) (_pointerPending, _pointerWas) = (true, null);
+            UpdateCardPointer(); // or one that failed before
 
             _isNewProject = false;
             RefreshAllRows();
             _savedZdt = _project!.ZdtOnDisk;
             Status = $"保存しました → {_project!.FolderPath}  [{report}]";
             Shell?.RememberRecent(_project.FolderPath, DeviceKind.R24);
+            if (report.Kept.Count > 0)
+                _dlg.Show("次の WAV は、削除する予定にしたあとでほかのソフトなどが書き換えたか、ヘッダの長さより多くのデータが入っているため、削除せずに AUDIO フォルダに残しました。\n\n" +
+                    string.Join("\n", report.Kept.Select(Path.GetFileName)) + "\n\n" +
+                    "不要なら、エクスプローラーで削除してください。", "残した音声ファイル", DialogKind.Information);
+            if (report.Unfinished.Count > 0)
+                _dlg.Show("保存は完了しましたが、次の後始末ができませんでした。\n\n" + string.Join("\n", report.Unfinished) + "\n\n" +
+                    "ほかのソフトがファイルを開いている場合や、ファイルが読み取り専用の場合は、それを直してから、もう一度保存してください。残った分だけをやり直します。",
+                    "保存の後始末", DialogKind.Warning);
+            if (report.OriginalWarning != null)
+                _dlg.Show(report.OriginalWarning, "元のプロジェクトの確認", DialogKind.Warning);
             return true;
         }
         catch (Exception ex)
         {
+            RefreshAllRows(); // what it has found out about the WAVs
             _dlg.Show(ex.Message, "保存エラー", DialogKind.Error);
             return false;
         }
-        finally { IsBusy = false; }
+        finally
+        {
+            next?.Dispose();
+            IsBusy = false;
+        }
     }
 
-    /// <summary>For a new project, write SYS\ZOOM.ZDT if the folder sits at &lt;card&gt;\PROJECT\&lt;name&gt;.</summary>
-    private void TryWriteCardPointer()
+    /// <summary>
+    /// SYS\ZOOM.ZDT is still to be brought up to date: after a rename for the name the project had then
+    /// (<see cref="_pointerWas"/>), or to select a new project (null). Counts as unsaved, so that the next
+    /// save tries again.
+    /// </summary>
+    private bool _pointerPending;
+    private string? _pointerWas;
+
+    private void UpdateCardPointer()
     {
+        if (!_pointerPending) return;
         try
         {
-            var projectDir = Directory.GetParent(_project!.FolderPath);
-            if (projectDir == null || !string.Equals(projectDir.Name, R24Card.ProjectDir, StringComparison.OrdinalIgnoreCase))
-                return; // not under a PROJECT\ folder -> can't meaningfully write the card pointer
-            string cardRoot = projectDir.Parent!.FullName;
-            string name = Path.GetFileName(_project.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            R24Card.WriteCardPointer(cardRoot, name);
+            R24Card.UpdateFor(_project!.FolderPath, _pointerWas);
+            _pointerPending = false;
         }
-        catch { /* best effort; a missing card pointer doesn't corrupt the project */ }
+        catch (Exception ex)
+        {
+            // Not a file of the R24: trying again will not change that.
+            if (ex is InvalidDataException) _pointerPending = false;
+            _dlg.Show("プロジェクトは問題ありませんが、カードの「選択中のプロジェクト」の情報（SYS\\ZOOM.ZDT）を更新できませんでした。\n\n" + ex.Message + "\n\n" +
+                (_pointerPending ? "ほかのソフトがこのファイルを開いている場合や、書き込み禁止の場合は、それを直してから保存してください。保存のときに更新します。"
+                    : "R24 本体で、プロジェクトを選び直してください。"),
+                "カードの情報の更新", DialogKind.Warning);
+        }
     }
 
     // ---- preview playback --------------------------------------------------

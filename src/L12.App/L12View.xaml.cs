@@ -24,6 +24,8 @@ public partial class L12View : UserControl, IDeviceView
     public System.Threading.Tasks.Task<bool> SaveAsync() => _vm.SaveAsync();
     public void OpenProjectPath(string folder) => _vm.OpenPath(folder);
     public void CloseProject() => _vm.CloseProject();
+    public void LetGoOfFolder() => _vm.LetGoOfFolder();
+    public void TakeFolderBack() => _vm.TakeFolderBack();
     public void StopPreview() => _vm.StopPreview();
 
     private void ProjectName_MouseDown(object sender, MouseButtonEventArgs e)
@@ -41,7 +43,8 @@ public partial class L12View : UserControl, IDeviceView
     private void Seek_DragStarted(object sender, System.Windows.Controls.Primitives.DragStartedEventArgs e) => _vm.BeginSeek();
     private void Seek_DragCompleted(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e) => _vm.EndSeek();
 
-    private const string TrackDragFormat = "L12Track";
+    // Of this window only: a track number dragged here from another one is of another project.
+    private static readonly string TrackDragFormat = $"L12Track {Environment.ProcessId}";
 
     /// <summary>Start a track-swap drag when the user drags a track's name onto another track.</summary>
     private void Grip_MouseMove(object sender, MouseEventArgs e)

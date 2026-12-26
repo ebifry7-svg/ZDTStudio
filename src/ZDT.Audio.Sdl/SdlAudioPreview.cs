@@ -48,6 +48,8 @@ public sealed class SdlAudioPreview : IAudioPreview
     private volatile bool _running;
     private volatile bool _playing;
     private volatile bool _endRaised;
+    private bool _endUntold; // the end is reached, but the event for it has not run yet
+    private int _seeks; // tells an end reached before a seek from one after it
     private DateTime _lastPoll = DateTime.MinValue;
 
     public event Action<double>? PositionChanged;
@@ -132,7 +134,7 @@ public sealed class SdlAudioPreview : IAudioPreview
                 _totalFrames = info.FrameCount;
                 _seekBaseFrame = 0;
                 _framesFed = 0;
-                _endRaised = false;
+                _endRaised = _endUntold = false;
                 _fs = File.OpenRead(path);
                 _fs.Position = info.DataOffset;
             }
@@ -144,7 +146,7 @@ public sealed class SdlAudioPreview : IAudioPreview
         catch (Exception ex)
         {
             Stop();
-            Raise(() => Failed?.Invoke(ex.Message));
+            Raise(() => { if (_pump == null) Failed?.Invoke(ex.Message); }); // else the next one plays already
         }
     }
 
@@ -158,7 +160,7 @@ public sealed class SdlAudioPreview : IAudioPreview
     public void Pause()
     {
         if (_dev == 0) return;
-        _playing = false;
+        lock (_lock) _playing = _endUntold = false;
         SDL.SDL_PauseAudioDevice(_dev, 1);
     }
 
@@ -196,7 +198,7 @@ public sealed class SdlAudioPreview : IAudioPreview
     {
         bool wasLoaded = _dev != 0;
         Stop();
-        if (wasLoaded) Raise(() => Ended?.Invoke());
+        if (wasLoaded) Raise(() => { if (_pump == null) Ended?.Invoke(); });
     }
 
     private void Seek(double seconds)
@@ -209,7 +211,10 @@ public sealed class SdlAudioPreview : IAudioPreview
             _fs.Position = _info.DataOffset + frame * _srcBytesPerFrame;
             _seekBaseFrame = frame;
             _framesFed = 0;
-            _endRaised = false;
+            // To whoever seeks it still plays, and the event that would tell otherwise is void now.
+            if (_endUntold) _playing = true;
+            _endRaised = _endUntold = false;
+            _seeks++;
         }
     }
 
@@ -227,10 +232,7 @@ public sealed class SdlAudioPreview : IAudioPreview
         {
             _running = false;
             string msg = ex.Message;
-            var me = Thread.CurrentThread;
-            // By the time this runs the user may have stopped or opened something else; only shut
-            // down the playback this thread belonged to.
-            Raise(() => { if (ReferenceEquals(_pump, me)) { Stop(); Failed?.Invoke(msg); } });
+            RaiseHere(() => { Stop(); Failed?.Invoke(msg); });
         }
     }
 
@@ -241,7 +243,8 @@ public sealed class SdlAudioPreview : IAudioPreview
 
         while (_running)
         {
-            bool atEnd = false;
+            bool ended = false;
+            int seeks = 0;
             lock (_lock)
             {
                 if (_fs != null && _info != null && _dev != 0)
@@ -266,30 +269,36 @@ public sealed class SdlAudioPreview : IAudioPreview
                                 if (SDL.SDL_QueueAudio(_dev, (IntPtr)p, (uint)outLen) != 0)
                                 {
                                     string err = SDL.SDL_GetError();
-                                    Raise(() => Failed?.Invoke($"SDL_QueueAudio: {err}"));
+                                    RaiseHere(() => Failed?.Invoke($"SDL_QueueAudio: {err}"));
                                 }
                             }
                             _framesFed += got / _srcBytesPerFrame;
                         }
                         else if (SDL.SDL_GetQueuedAudioSize(_dev) == 0)
                         {
-                            atEnd = true;
+                            // In here, or a seek could come between this and the event.
+                            ended = !_endRaised && _playing;
+                            seeks = _seeks;
+                            if (ended) (_endRaised, _endUntold, _playing) = (true, true, false);
                         }
                     }
                 }
             }
 
-            if (atEnd && !_endRaised && _playing)
+            if (ended)
             {
-                _endRaised = true;
-                _playing = false;
-                Raise(() => Ended?.Invoke());
+                RaiseHere(() =>
+                {
+                    if (_seeks != seeks) return;
+                    _endUntold = false;
+                    Ended?.Invoke();
+                });
             }
             else if (_playing && DateTime.UtcNow - _lastPoll >= PollInterval)
             {
                 _lastPoll = DateTime.UtcNow;
                 double pos = Position;
-                Raise(() => PositionChanged?.Invoke(pos));
+                RaiseHere(() => PositionChanged?.Invoke(pos));
             }
 
             Thread.Sleep(20);
@@ -313,6 +322,16 @@ public sealed class SdlAudioPreview : IAudioPreview
             dst[o++] = src[i + 2];
         }
         return o;
+    }
+
+    /// <summary>
+    /// The same from the pump thread. By the time it runs the user may have stopped or opened something else:
+    /// only for the playback that thread belongs to.
+    /// </summary>
+    private void RaiseHere(Action a)
+    {
+        var me = Thread.CurrentThread;
+        Raise(() => { if (ReferenceEquals(_pump, me)) a(); });
     }
 
     /// <summary>Run an event on the thread that created us, so view models can touch bindings.</summary>

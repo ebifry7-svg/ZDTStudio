@@ -45,7 +45,7 @@ public partial class R24BulkImportDialog : Window
         {
             ClickSection.Visibility = Visibility.Visible;
             ClickBox.IsChecked = existingClickTrack == null;
-            ClickBox.Content = $"'{click.TargetName}' をクリックとして有効にする";
+            ClickBox.Content = $"'{click.TargetName.Replace("_", "__")}' をクリックとして有効にする";
 
             if (existingClickTrack is int t)
             {
@@ -100,6 +100,11 @@ public partial class R24BulkImportDialog : Window
         Plan = _replan(_clickSlots[i]);
         ShowPlan(Plan);
         if (OkBtn != null) OkBtn.IsEnabled = Plan.CanApply;
+        if (Plan.Errors.Count > 0)
+        {
+            HeadText.Text = "取り込めません。\n" + string.Join("\n", Plan.Errors);
+            PlanList.ItemsSource = null;
+        }
     }
 
     private void Ok_Click(object sender, RoutedEventArgs e) => DialogResult = true;

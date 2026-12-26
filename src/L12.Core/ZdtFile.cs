@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using ZDT.Shared;
 
 namespace L12.Core;
 
@@ -55,25 +56,12 @@ public sealed class ZdtFile
     /// previous file whole: without a readable PRJDATA.ZDT the device cannot open the project at all.
     /// </summary>
     /// <returns>The bytes written: an edit made meanwhile is not among them.</returns>
-    public byte[] Save(string path)
+    /// <param name="overwrite">Without it, a file that has turned up there is an error and stays.</param>
+    public byte[] Save(string path, bool overwrite = true)
     {
         byte[] data = ToBytes();
-        string tmp = path + ".tmp";
-        try
-        {
-            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.Write(data);
-                fs.Flush(flushToDisk: true);
-            }
-            File.Move(tmp, path, overwrite: true);
-            return data;
-        }
-        catch
-        {
-            try { File.Delete(tmp); } catch { /* best effort */ }
-            throw;
-        }
+        WorkFile.WriteBytes(path, data, overwrite);
+        return data;
     }
 
     public byte[] ToBytes() => (byte[])_data.Clone();
@@ -168,9 +156,6 @@ public sealed class ZdtFile
 
     /// <summary>Map a sample rate in Hz to its ZDT flag value.</summary>
     public static int SampleRateFlag(int hz) => hz switch { 48000 => 1, 96000 => 3, _ => 0 };
-
-    /// <summary>The L-12 disables EQ and FX at 96 kHz (only pan remains usable).</summary>
-    public bool EqFxAvailable => SampleRate != 3;
 
     private const int PlayStateBase = 0xA7C;
 

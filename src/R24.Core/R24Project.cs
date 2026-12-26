@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using ZDT.Shared;
 
 namespace R24.Core;
 
@@ -61,6 +62,24 @@ public sealed class R24Track
     /// </summary>
     public bool IsLoop { get; set; }
 
+    /// <summary>The header could be read only after opening, so the save still has to settle the click selector by it.</summary>
+    internal bool ReadLate { get; set; }
+
+    /// <summary>...and the file is perhaps not the one of when the project was opened: the stereo link as well.</summary>
+    internal bool Exchanged { get; set; }
+
+    /// <summary>What a WAV that went missing was, to tell whether it is that one when it is back. Null if never read.</summary>
+    internal WavInfo? Was { get; set; }
+
+    /// <summary>
+    /// PRJDATA names this stereo track's WAV for its right side as well. That slot counts as empty then (one
+    /// file, one track); the save writes the name there again as long as this track keeps the WAV.
+    /// </summary>
+    internal bool NamedTwice { get; set; }
+
+    /// <summary>The slot gets another WAV, or none.</summary>
+    internal void Forget() => (ReadLate, Exchanged, Was, NamedTwice) = (false, false, null, false);
+
     /// <summary>Label like "1/2", "3", "23/24" based on current assignment/link state.</summary>
     public string Label => IsStereo ? $"{Number}/{Number + 1}" : Number.ToString();
 }
@@ -98,15 +117,6 @@ public sealed class R24Project
     public IReadOnlyList<R24Track> Tracks => _tracks;
     public bool HasPendingFileChanges { get; private set; }
 
-    /// <summary>
-    /// Whether Save pads every shorter track with silence up to the longest one. OFF by default:
-    /// all tracks start at t=0 (head-aligned) and the device tolerates differing lengths (confirmed
-    /// on L-12 by a fragmentary re-record; R24 assumed the same). Padding would rewrite the user's
-    /// WAVs on every save — unacceptable once takes exist, since switching a take would silently
-    /// grow the take file. Kept as a switch in case hardware ever turns out to require equal lengths.
-    /// </summary>
-    public bool PadTracksToCommonLength { get; set; }
-
     private int[] PresentBitDepths =>
         _tracks.Where(t => t.Present && t.Info != null).Select(t => t.Info!.BitsPerSample).Distinct().ToArray();
 
@@ -119,13 +129,18 @@ public sealed class R24Project
     /// </summary>
     public int? BitDepth => PresentBitDepths.Length == 1 ? PresentBitDepths[0] : null;
 
-    /// <summary>Effective sample rate (Hz): from a present track's WAV, else the project's own flag (0x2710).</summary>
+    /// <summary>Effective sample rate (Hz): the project's flag (0x2710), unless its WAVs all say otherwise.</summary>
     public int SampleRateHz => RateExcluding(-1);
 
-    /// <summary>The rate a WAV for this slot must have: that of the other tracks, else the project's flag.</summary>
-    private int RateExcluding(int index) =>
-        _tracks.FirstOrDefault(t => t.Index != index && t.Present && t.Info != null)?.Info?.SampleRate
-        ?? Zdt.SampleRateHz;
+    /// <summary>
+    /// The rate a WAV for this slot must have: the project's, unless the other tracks all say otherwise. The save
+    /// sets the project's by them then (<see cref="SettleRate"/>).
+    /// </summary>
+    private int RateExcluding(int index)
+    {
+        var rates = _tracks.Where(t => t.Index != index && t.Present && t.Info != null).Select(t => t.Info!.SampleRate).ToList();
+        return rates.Count == 0 || rates.Contains(Zdt.SampleRateHz) ? Zdt.SampleRateHz : rates[0];
+    }
 
     private readonly R24Track[] _tracks;
 
@@ -147,6 +162,8 @@ public sealed class R24Project
     /// </summary>
     public static R24Project CreateNew(string folderPath, int sampleRateHz = 44100)
     {
+        if (sampleRateHz is not (44100 or 48000))
+            throw new ArgumentException($"サンプルレート {sampleRateHz} Hz のプロジェクトは作れません（44.1 / 48 kHz に対応しています）。");
         var zdt = R24ZdtFile.CreateNew();
         zdt.SampleRate = R24ZdtFile.SampleRateFlag(sampleRateHz);
         // Faders are left at the template's values — all 100 (unity), which is what the device itself
@@ -164,8 +181,17 @@ public sealed class R24Project
         if (!File.Exists(zdtPath))
             throw new FileNotFoundException($"{ZdtName} not found in project folder.", zdtPath);
 
-        var proj = new R24Project(folderPath, R24ZdtFile.Load(zdtPath));
+        FolderLock.Check(folderPath); // half written until that save is through
+        var proj = LoadUnlocked(folderPath);
+        FolderLock.Check(folderPath); // one that began meanwhile
+        return proj;
+    }
+
+    private static R24Project LoadUnlocked(string folderPath)
+    {
+        var proj = new R24Project(folderPath, R24ZdtFile.Load(Path.Combine(folderPath, ZdtName)));
         proj._zdtOnDisk = proj.Zdt.ToBytes();
+        proj._born = Born(folderPath);
         string audio = Path.Combine(folderPath, AudioDir);
         foreach (var tr in proj._tracks)
         {
@@ -177,53 +203,158 @@ public sealed class R24Project
             if (File.Exists(p))
             {
                 tr.ExistingPath = p;
+                proj.NoteSeen(p);
                 try { tr.Info = R24Wav.ReadInfo(p); } catch { /* leave Info null on parse issue */ }
             }
         }
+        for (int i = 0; i < proj._tracks.Length; i += 2)
+        {
+            // One we cannot read may be a mono WAV on two tracks: see ReadUnread.
+            if (proj._tracks[i].IsStereo && proj.IsOnRightToo(i)) proj.TakeRightSide(i);
+        }
+        // A stereo WAV put where there is no room for its right side: as if it could not be read, or what is done
+        // to it would be done to the other track as well.
+        foreach (var tr in proj._tracks)
+            if (tr.IsStereo && !(tr.IsOddNumber && (!proj._tracks[tr.Index + 1].IsAssigned || proj.Zdt.GetStereoLinkForTrack(tr.Index))))
+                tr.Info = null;
         proj.RecomputeStereoHalves();
         return proj;
+    }
+
+    /// <summary>Whether the right side of the pair has the same file of AUDIO\ on record as the left one.</summary>
+    private bool IsOnRightToo(int left) =>
+        _tracks[left] is { IsOddNumber: true, IsAssigned: true, ImportSource: null } l && _tracks[left + 1] is { ImportSource: null } r &&
+        TargetNameOf(l).Equals(TargetNameOf(r), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>See <see cref="R24Track.NamedTwice"/>.</summary>
+    private void TakeRightSide(int left)
+    {
+        var right = _tracks[left + 1];
+        right.Forget();
+        (right.RecordedName, right.ExistingPath, right.Info) = ("", null, null);
+        _tracks[left].NamedTwice = true;
     }
 
     /// <summary>PRJDATA.ZDT as we last read or wrote it in <see cref="FolderPath"/>. Null until a new project is saved.</summary>
     public byte[]? ZdtOnDisk => _zdtOnDisk;
     private byte[]? _zdtOnDisk;
 
+    /// <summary>False for a new project until its first save: a folder found under its path is not ours.</summary>
+    public bool IsSaved => _zdtOnDisk != null;
+
+    private FolderLock? _lock;
+
+    /// <summary>
+    /// Keep other windows out of the project's folder until disposed. Null when we have it already. Throws
+    /// when another one is saving there.
+    /// </summary>
+    private IDisposable? LockFolder()
+    {
+        if (_lock != null) return null;
+        _lock = FolderLock.Take(FolderPath);
+        return new Unlocker(this);
+    }
+
+    private sealed class Unlocker(R24Project project) : IDisposable
+    {
+        public void Dispose()
+        {
+            project._lock?.Dispose();
+            project._lock = null;
+        }
+    }
+
     /// <summary>
     /// Throws when the project is no longer in its folder (folder moved, card taken out or exchanged):
     /// saving there would make a new project without its audio, and call that a success. PRJDATA.ZDT alone
     /// missing is no reason to refuse: we hold its contents, and saving puts it back.
     /// </summary>
-    public void RequireOnDisk()
+    /// <param name="forRename">Another project must not be renamed for ours: refuse as well when we cannot tell.</param>
+    public void RequireOnDisk(bool forSaveAs = false, bool forRename = false)
     {
+        if (_lock == null) FolderLock.Check(FolderPath);
         if (_zdtOnDisk != null && !File.Exists(Path.Combine(FolderPath, ZdtName)) &&
             !(Directory.Exists(FolderPath) && _tracks.All(t => t.ExistingPath == null || File.Exists(t.ExistingPath))))
             throw new InvalidOperationException(
                 $"プロジェクトが元の場所に見つかりません。何も変更していません。\n{FolderPath}\n\n" +
                 "SDカードを抜いた場合は、同じカードを挿してからもう一度お試しください。\n" +
                 "フォルダを移動した場合は、移動先のプロジェクトを開き直してください。");
-        if (ChangedOnDisk(FolderPath, _zdtOnDisk) && !IsStillThisProject())
+        bool? same = ChangedOnDisk(FolderPath, _zdtOnDisk) || !IsSameFolder ? IsStillThisProject() : true;
+        if (same == null && (forRename || forSaveAs)) // a save-as brings along all the takes found there
+            throw new InvalidOperationException(
+                $"{ZdtName} が書き換えられていて、開いたときと同じプロジェクトかどうかを確かめられません。何も変更していません。\n{FolderPath}\n\n" +
+                "プロジェクトを開き直してください。");
+        if (same == false)
             throw new InvalidOperationException(
                 $"同じ場所に、別のプロジェクトがあるようです。何も変更していません。\n{FolderPath}\n\n" +
                 "SDカードを差し替えた場合は、元のカードを挿してからもう一度お試しください。\n" +
                 "いま挿しているカードのプロジェクトを使うとき（本体で全トラックを録音し直したときも）は、開き直してください。");
+        try { FinishRollBack(); }
+        catch when (forSaveAs) { } // it is the way out when this folder cannot be put right
     }
 
     /// <summary>
-    /// Whether the PRJDATA.ZDT found at our path, though not as we left it, still belongs to this project.
-    /// Another card can hold another project under the same name; there, no track is the WAV we know.
+    /// The WAVs of AUDIO\ that are or were on a track since the last save, by name, as they were when we last
+    /// read their header (length and time only, unless we wrote them): what the user has been shown, and what
+    /// tells this project from another one.
     /// </summary>
-    private bool IsStillThisProject()
+    private readonly Dictionary<string, FileMark?> _seen = new(StringComparer.OrdinalIgnoreCase);
+
+    private void NoteSeen(string path, bool ours = false) => _seen[Path.GetFileName(path)] = ours ? FileMark.TryOf(path) : FileMark.Stamp(path);
+
+    /// <summary>The same with a mark (<see cref="FileMark.Stamp"/>) taken BEFORE the header was read: one written anew in
+    /// between must not pass for the one whose length is shown.</summary>
+    private void NoteSeen(string path, FileMark? before) => _seen[Path.GetFileName(path)] = before;
+
+    private bool IsAsSeen(string path) =>
+        !_seen.TryGetValue(Path.GetFileName(path), out var seen) || seen == null || FileMark.Still(path, seen);
+
+    /// <summary>When the project's folder was made: another one put in its place has another time, even with the same
+    /// PRJDATA.ZDT. Null when unknown.</summary>
+    private DateTime? _born;
+
+    private static DateTime? Born(string folder) =>
+        new DirectoryInfo(folder) is { Exists: true } dir ? dir.CreationTimeUtc : null;
+
+    private bool IsSameFolder => _born == null || Born(FolderPath) is not { } now || now == _born;
+
+    /// <summary>
+    /// Whether the PRJDATA.ZDT found at our path, though not as we left it, still belongs to this project.
+    /// Another card can hold another project under the same name; there, no track is the file we know. The
+    /// format and length of the audio do not tell: takes of the same song have the same. Null: there is no
+    /// track to go by. In a folder that is not the one we opened, a copy of ours can have some of its tracks:
+    /// there everything has to be as we know it.
+    /// </summary>
+    private bool? IsStillThisProject()
     {
-        var known = _tracks.Where(t => t.ImportSource == null && t.ExistingPath != null && t.Info != null).ToList();
-        return known.Count == 0 || known.Any(t =>
-        {
-            try { return R24Wav.ReadInfo(t.ExistingPath!) == t.Info; }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or InvalidDataException or EndOfStreamException) { return false; }
-            catch { return true; } // in use: says nothing either way, and copying it fails by itself
-        });
+        // Also those taken off their track since the last save: they are still there.
+        var known = _seen.Where(s => s.Value != null).Select(s => Path.Combine(FolderPath, AudioDir, s.Key)).ToList();
+        bool sameFolder = IsSameFolder;
+        if (!sameFolder && ChangedOnDisk(FolderPath, _zdtOnDisk)) return false;
+        // Of an identical project without a WAV we know, one that has some is another one.
+        string audio = Path.Combine(FolderPath, AudioDir);
+        if (known.Count == 0 && !sameFolder && Directory.Exists(audio) && Directory.EnumerateFiles(audio, "*.wav").Any(f => !IsAppleDouble(f))) return false;
+        return known.Count == 0 ? null
+            : sameFolder ? known.Any(IsAsSeen) : known.All(IsAsSeen);
     }
 
+    /// <summary>Whether what is at our path now is another project (card exchanged, or made there meanwhile).</summary>
+    private bool IsAnotherProject() => _zdtOnDisk == null
+        ? File.Exists(Path.Combine(FolderPath, ZdtName))
+        : (ChangedOnDisk(FolderPath, _zdtOnDisk) || !IsSameFolder) && IsStillThisProject() == false;
+
     /// <summary>Whether a PRJDATA.ZDT holds something other than what we last read or wrote there.</summary>
+    /// <summary>Whether the folder has another state of the project than the one we have, for a view that has been away.</summary>
+    public bool IsOutdated()
+    {
+        try
+        {
+            return File.Exists(Path.Combine(FolderPath, ZdtName)) && (ChangedOnDisk(FolderPath, _zdtOnDisk) ||
+                _tracks.Any(t => t.ExistingPath != null ? !IsAsSeen(t.ExistingPath) : t.IsMissing && File.Exists(Path.Combine(FolderPath, AudioDir, t.RecordedName))));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; } // the save looks again
+    }
+
     private static bool ChangedOnDisk(string folder, byte[]? expected)
     {
         string path = Path.Combine(folder, ZdtName);
@@ -237,6 +368,15 @@ public sealed class R24Project
     private void RequireUnchangedOnDisk()
     {
         RequireOnDisk();
+        RequireZdtUnchanged();
+    }
+
+    private void RequireZdtUnchanged()
+    {
+        if (_zdtOnDisk == null && File.Exists(Path.Combine(FolderPath, ZdtName)))
+            throw new InvalidOperationException(
+                $"保存先には、すでに別のプロジェクトがあります。何も変更していません。\n{FolderPath}\n\n" +
+                "「名前を付けて保存」で、別の名前にしてください。");
         if (ChangedOnDisk(FolderPath, _zdtOnDisk))
             throw new InvalidOperationException(
                 $"プロジェクトを開いたあとで、本体などによって {ZdtName} が書き換えられています。何も変更していません。\n{FolderPath}\n\n" +
@@ -287,12 +427,14 @@ public sealed class R24Project
     public string ImportTrack(int index, string wavPath, string? saveAsName = null)
     {
         var tr = _tracks[index];
+        ReadUnread();
         RequireEditable(index);
 
         string wantedName = saveAsName ?? Path.GetFileName(wavPath);
         if (ValidateWavFileName(wantedName) is { } nameError)
             throw new R24InvalidWavNameException(wavPath, nameError);
 
+        var seen = FileMark.Stamp(wavPath);
         var info = R24Wav.ReadInfo(wavPath);
 
         if (CheckFormat(index, info) is { } formatError) throw new InvalidOperationException(formatError);
@@ -322,15 +464,16 @@ public sealed class R24Project
         // (which threw at save time) and, at best, leaving a pointless duplicate. The one exception
         // is a file another slot still holds — one file per track, so that one really is copied.
         string name = Path.GetFileName(wavPath);
-        if (saveAsName == null && IsInsideAudioFolder(wavPath) && TrackUsingFile(name, index) == null)
+        if (saveAsName == null && IsInsideAudioFolder(wavPath) && TrackHoldingFile(name, index) == null)
         {
-            PointAt(tr, wavPath, info);
+            PointAt(tr, wavPath, info, seen);
             HasPendingFileChanges = true;
             RecomputeStereoHalves();
             MarkSlotAssigned(index);
             return name;
         }
 
+        tr.Forget();
         tr.ImportSource = wavPath;
         tr.ImportTargetName = ResolveImportName(index, wavPath, wantedName);
         tr.Info = info;
@@ -338,6 +481,72 @@ public sealed class R24Project
         RecomputeStereoHalves();
         MarkSlotAssigned(index);
         return tr.ImportTargetName;
+    }
+
+    /// <summary>
+    /// Read the headers that could not be read before (another app had the WAV open). Mono or stereo decides
+    /// which slots are taken, so this comes before anything that depends on it. One that does not go with the
+    /// other tracks stays unread. What the user has been shown (<see cref="_seen"/>) does not change by this.
+    /// </summary>
+    /// <param name="saving">Also take up WAVs that were missing and are back: the view shows them after the save.</param>
+    /// <returns>Why such a one does not fit, or null.</returns>
+    private string? ReadUnread(bool saving = false)
+    {
+        string? misfit = null;
+        bool read = false;
+        foreach (var tr in _tracks)
+        {
+            if (tr.Info != null || tr.ImportSource != null || !(tr.ExistingPath != null || (saving && tr.IsMissing))) continue;
+            string path = tr.ExistingPath ?? Path.Combine(_carryOverFrom ?? FolderPath, AudioDir, tr.RecordedName);
+            bool back = tr.ExistingPath == null, other = !back && !IsAsSeen(path);
+            WavInfo info;
+            var seen = FileMark.Stamp(path);
+            try { info = R24Wav.ReadInfo(path); }
+            catch (Exception ex)
+            {
+                // One that is as it was when the project was opened fits as well as it did then.
+                if (saving && (back || other) && IsInUse(ex) && File.Exists(path))
+                    misfit ??= $"トラック{tr.Number}の {Path.GetFileName(path)} が、プロジェクトを開いたあとで変わったか、元の場所に戻されていて、いまは読めません。\n" +
+                        "ほかのソフトが開いている場合は、閉じてから保存してください。";
+                continue;
+            }
+            string? error = null;
+            bool twice = info.Channels == 2 && IsOnRightToo(tr.Index);
+            bool rightTaken = tr.IsOddNumber && !twice && _tracks[tr.Index + 1].IsAssigned;
+            bool Added(R24Track t) => t.ImportSource != null || (t.ExistingPath != null && _chosen.Contains(Path.GetFileName(t.ExistingPath)));
+            // The project came like this (see LoadUnlocked): carried as it is.
+            if (info.Channels == 2 && !back && !other && (!tr.IsOddNumber || (rightTaken && !Added(_tracks[tr.Index + 1])))) continue;
+            if (info.Channels == 2 && (!tr.IsOddNumber || rightTaken))
+                error = "ステレオなので、" + (tr.IsOddNumber ? $"トラック{tr.Number + 1}に別の WAV がある今の割り当てとは合いません。" : "偶数トラックには割り当てられません。");
+            else if (info.Channels == 2 && (back || other) && _tracks[tr.Index + 1].IsLoop && !Zdt.GetStereoLinkForTrack(tr.Index))
+                error = $"ステレオですが、ステレオリンク相手のトラック{tr.Number + 1}が「LOOPトラック」に指定されています。";
+            // One that never went with the project is carried as it is, but nothing may be added to such a mix.
+            else if (other || (back && ((info.SampleRate, info.BitsPerSample) != (tr.Was?.SampleRate, tr.Was?.BitsPerSample) || info.Channels is not (1 or 2) || info.FrameCount == 0)) ||
+                     (info.SampleRate != RateExcluding(tr.Index) &&
+                      _tracks.Any(t => t.ImportSource != null || (t.ExistingPath != null && _chosen.Contains(Path.GetFileName(t.ExistingPath))))))
+                error = CheckFormat(tr.Index, info);
+            if (error != null)
+            {
+                misfit ??= $"トラック{tr.Number}の {Path.GetFileName(path)} は、前に読めなかったため確かめていませんでしたが、割り当てに問題があります。\n{error}\n" +
+                    (tr.IsLoop ? "LOOPトラックなので、WAV を元に戻すか、プロジェクトを開き直してください。" : "WAV を元に戻すか、どちらかの割り当てを解除してください。");
+                continue;
+            }
+            if (back) NoteSeen(path, seen);
+            tr.ExistingPath = path;
+            tr.Info = info;
+            tr.ReadLate = true;
+            tr.Exchanged |= back || other;
+            if (twice) TakeRightSide(tr.Index);
+            else if (tr.NamedTwice && info.Channels == 1)
+            {
+                // Stereo no longer: just a WAV that two tracks have on record. (The other one is read next.)
+                tr.NamedTwice = false;
+                if (_tracks[tr.Index + 1] is { IsAssigned: false } right) (right.RecordedName, right.ExistingPath) = (TargetNameOf(tr), path);
+            }
+            read = true;
+        }
+        if (read) RecomputeStereoHalves();
+        return misfit;
     }
 
     /// <summary>
@@ -357,8 +566,12 @@ public sealed class R24Project
             return $"1ch(モノ) または 2ch(ステレオ) のWAVが必要です（{info.Channels}ch）。";
         if (info.FrameCount == 0)
             return "音声データがありません。";
+        if (info.SampleRate is not (44100 or 48000)) // even if a track that came with the project has it
+            return $"対応していないサンプルレートです（{Khz(info.SampleRate)}）。R24 で使えるのは 44.1kHz と 48kHz です。";
         int rate = RateExcluding(index);
-        if (info.SampleRate != rate)
+        // The only track: by the rate shown, too, which is its own.
+        bool alone = !_tracks.Any(t => t.Index != index && t.Present && t.Info != null);
+        if (info.SampleRate != rate && !(alone && info.SampleRate == SampleRateHz))
             return $"サンプルレートが一致しません。\nプロジェクト = {Khz(rate)}、取り込むファイル = {Khz(info.SampleRate)}。\n" +
                    "サンプルレート変換は未対応です。プロジェクトの設定に合わせたWAVをご用意ください。";
         return null;
@@ -383,7 +596,9 @@ public sealed class R24Project
             }
             if (info == tr.Info) continue;
             // Mono or stereo decides which slots are taken, so that cannot change behind the user's back.
-            string? error = info.Channels != tr.Info?.Channels
+            string? error = info.Uncounted || info.Cut // as shown when it was queued, that was the user's choice; not any more
+                ? "ヘッダの長さと中身が合っていません。書き出しの途中か、ファイルが壊れている可能性があります。確かめてから、もう一度取り込んでください。"
+                : info.Channels != tr.Info?.Channels
                 ? "モノラルとステレオが変わっています。もう一度取り込んでください。"
                 : CheckFormat(tr.Index, info);
             if (error != null)
@@ -394,30 +609,119 @@ public sealed class R24Project
     }
 
     /// <summary>
+    /// The same for the WAVs already in AUDIO\: mono or stereo decides the stereo link, the slots taken and
+    /// the history file, all settled when the WAV was assigned. One we cannot read is carried as it is — but
+    /// not one the user has just chosen, or this very save has written.
+    /// </summary>
+    /// <param name="written">File names the save has written already.</param>
+    private void RefreshExistingTracks(IEnumerable<string>? written = null)
+    {
+        foreach (var tr in _tracks)
+        {
+            // Not the file we have put there: what it was made from may be about to be deleted. (Also one whose
+            // header we have never read.)
+            if (tr.ExistingPath != null && written?.Contains(Path.GetFileName(tr.ExistingPath), StringComparer.OrdinalIgnoreCase) == true && !IsAsSeen(tr.ExistingPath))
+                throw new IOException($"保存している間に、WAV がほかのソフトで変更または削除されました。もう一度保存してください。\n{tr.ExistingPath}");
+            if (_carryOverFrom == null && IsGone(tr) && !_chosen.Contains(Path.GetFileName(tr.ExistingPath!)) &&
+                written?.Contains(Path.GetFileName(tr.ExistingPath!), StringComparer.OrdinalIgnoreCase) != true)
+            {
+                // From now on missing, as it is after the next opening. A copy, though, would be without it for good.
+                tr.RecordedName = Path.GetFileName(tr.ExistingPath!);
+                tr.ExistingPath = null;
+                tr.Was = tr.Info;
+                tr.Info = null;
+                continue;
+            }
+            if (tr.ImportSource != null || tr.ExistingPath == null || tr.Info is not { } old) continue;
+            WavInfo info;
+            string name = Path.GetFileName(tr.ExistingPath);
+            var seen = FileMark.Stamp(tr.ExistingPath);
+            try { info = R24Wav.ReadInfo(tr.ExistingPath); }
+            catch (Exception ex)
+            {
+                // In use, and not what it was when it was assigned: nobody knows whether it still fits.
+                bool unknown = IsInUse(ex) && !IsAsSeen(tr.ExistingPath);
+                if (!(unknown || _chosen.Contains(name) || written?.Contains(name, StringComparer.OrdinalIgnoreCase) == true))
+                {
+                    if (!IsInUse(ex)) tr.Info = null; // no longer a WAV we can parse, as after the next opening
+                    continue;
+                }
+                throw new InvalidOperationException(
+                    $"トラック{tr.Number}に割り当てた {name} が、移動、削除、または変更されていて、いまは読めません。何も保存していません。\n{tr.ExistingPath}\n\n" +
+                    "ほかのソフトが開いている場合は閉じ、WAV を元に戻してから保存するか、別の WAV を割り当ててください。", ex);
+            }
+            if (info == old) continue;
+            string? error = info.Channels != old.Channels ? "モノラルとステレオが変わっています。"
+                : (info.Uncounted || info.Cut) && _chosen.Contains(name) ? "ヘッダの長さと中身が合っていません。書き出しの途中か、ファイルが壊れている可能性があります。"
+                : info.FrameCount == 0 || (info.SampleRate, info.BitsPerSample) != (old.SampleRate, old.BitsPerSample) ? CheckFormat(tr.Index, info)
+                : null;
+            if (error != null)
+                throw new InvalidOperationException(
+                    $"トラック{tr.Number}の {name} が、割り当てたあとで変わっています。何も保存していません。\n\n{error}\n" +
+                    (tr.IsLoop ? "LOOPトラックなので、割り当ての変更はできません。WAV を元に戻してから保存するか、プロジェクトを開き直してください。"
+                        : "このトラックの割り当てを解除してから、もう一度割り当ててください。"));
+            tr.Info = info;
+            NoteSeen(tr.ExistingPath, seen);
+        }
+    }
+
+    /// <summary>Whether a WAV could not be read because it is in use, and not for what is in it.</summary>
+    private static bool IsInUse(Exception ex) => ex is UnauthorizedAccessException or
+        (IOException and not (EndOfStreamException or FileNotFoundException or DirectoryNotFoundException));
+
+    /// <summary>
     /// Give a queued import another name when a file has turned up in AUDIO\ under the one chosen for it
-    /// since it was queued, so that the save does not write over that file.
+    /// since it was queued, so that the save does not write over that file. One queued as a copy of a WAV
+    /// another track had, and has given up since, is that WAV itself: it is used where it is.
     /// </summary>
     private void RefreshImportNames()
     {
         foreach (var tr in _tracks)
-            if (tr.ImportSource != null) tr.ImportTargetName = ResolveImportName(tr.Index, tr.ImportSource, TargetNameOf(tr));
+        {
+            if (tr.ImportSource == null) continue;
+            tr.ImportTargetName = ResolveImportName(tr.Index, tr.ImportSource, TargetNameOf(tr));
+            if (!PathEquals(tr.ImportSource, Path.Combine(FolderPath, AudioDir, tr.ImportTargetName))) continue;
+            _chosen.Add(tr.ImportTargetName);
+            tr.ExistingPath = tr.ImportSource;
+            tr.ImportSource = tr.ImportTargetName = null;
+        }
     }
 
+    /// <summary>
+    /// WAVs of AUDIO\ the user has assigned since the last save. Those have to be there when it is saved;
+    /// one that went missing from an assignment on the card keeps its record.
+    /// </summary>
+    private readonly HashSet<string> _chosen = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Point a slot at a WAV already in AUDIO\. Choosing a file also takes back its queued deletion.</summary>
-    private void PointAt(R24Track tr, string path, WavInfo info)
+    /// <param name="seen">Taken before <paramref name="info"/> was read.</param>
+    private void PointAt(R24Track tr, string path, WavInfo info, FileMark? seen)
     {
+        tr.Forget();
         tr.ImportSource = null;
         tr.ImportTargetName = null;
         tr.ExistingPath = path;
         tr.Info = info;
-        _pendingDeletes.Remove(Path.GetFileName(path));
+        NoteSeen(path, seen);
+        string name = Path.GetFileName(path);
+        _pendingDeletes.Remove(name);
+        _chosen.Add(name);
+        // An import that was to have this name was queued before the file was there.
+        if (TrackUsingFile(name, tr.Index) is { ImportSource: { } source } other) other.ImportTargetName = ResolveImportName(other.Index, source, name);
     }
 
     /// <summary>
     /// AUDIO files the user asked to delete along with an unassign; the next Save does it. Kept here and
-    /// not on the slot, because the slot may be refilled or swapped before that save.
+    /// not on the slot, because the slot may be refilled or swapped before that save. With each name goes
+    /// the file as it was then: one written anew under that name since is not what the user saw, and stays.
     /// </summary>
-    private readonly HashSet<string> _pendingDeletes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FileMark?> _pendingDeletes = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The WAVs written by a save that could not delete everything, as it wrote them (see <see cref="Finish"/>).</summary>
+    private readonly Dictionary<string, FileMark?> _written = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>WAVs that are deleted, but may still be in the take history.</summary>
+    private readonly HashSet<string> _deletedNames = new(StringComparer.OrdinalIgnoreCase);
 
     private static string Khz(int hz) => $"{hz / 1000.0:0.#}kHz";
 
@@ -436,6 +740,16 @@ public sealed class R24Project
     public R24Track? TrackUsingFile(string fileName, int exceptIndex = -1) =>
         _tracks.FirstOrDefault(t => t.Index != exceptIndex && t.IsAssigned &&
                                     string.Equals(TargetNameOf(t), fileName, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// The track (other than <paramref name="exceptIndex"/>) that this very file of AUDIO\ is on, or null. Unlike
+    /// <see cref="TrackUsingFile"/>, an import queued to be stored under that name is another file.
+    /// </summary>
+    public R24Track? TrackHoldingFile(string fileName, int exceptIndex = -1) =>
+        TrackUsingFile(fileName, exceptIndex) is { } t && !IsOtherFile(t, fileName) ? t : null;
+
+    private bool IsOtherFile(R24Track t, string fileName) =>
+        t.ImportSource != null && !PathEquals(t.ImportSource, Path.Combine(FolderPath, AudioDir, fileName));
 
     /// <summary>
     /// Bring the two per-track flag fields in line with a slot we just filled.
@@ -457,12 +771,33 @@ public sealed class R24Project
 
         Zdt.SetTrackAudible(index, true);
         if (stereo && index + 1 < R24ZdtFile.TrackCount) Zdt.SetTrackAudible(index + 1, true);
+        SettleLink(index);
+    }
 
+    /// <summary>The part of <see cref="MarkSlotAssigned"/> that goes by mono or stereo: the link, and the click selector.</summary>
+    private void SettleLink(int index)
+    {
+        bool stereo = _tracks[index].IsStereo;
+
+        // A pair linked anew starts level. Whether the device heeds the right side's fader is not known (its own
+        // pairs often differ), but with the value of whatever was there before it could be silent.
+        if (stereo && !Zdt.GetStereoLinkForTrack(index)) Zdt.SetFader(index + 1, Zdt.GetFader(index));
         Zdt.SetStereoLinkForTrack(index, stereo);
 
+        SettleClick(index);
+    }
+
+    /// <summary>Give the click selector the form that fits what is on the slot now, if it points there.</summary>
+    private void SettleClick(int index)
+    {
+        bool stereo = _tracks[index].IsStereo;
         // The click selector has one value for a mono track and another for a pair, so a click slot
         // refilled with the other type needs it rewritten.
-        if (Zdt.ClickModeIsActive && Zdt.ClickTrackIndex == index) PointClickAt(index);
+        // That includes a click on the even track of what is now a pair, and one on a pair of which only the
+        // even track is taken, by a mono WAV.
+        if (Zdt.ClickModeIsActive && (Zdt.ClickTrackIndex == index || (stereo && Zdt.ClickTrackIndex == index + 1) ||
+                (!stereo && R24ZdtFile.TryDecodeClickValue(Zdt.ClickTrackValue) is { IsPair: true } c && c.TrackNumber == index && !_tracks[index - 1].IsAssigned)))
+            PointClickAt(index);
     }
 
     // ---- click destination --------------------------------------------------
@@ -470,8 +805,11 @@ public sealed class R24Project
     /// <summary>Make a slot the click source, in the selector form that fits what it holds.</summary>
     public void PointClickAt(int index)
     {
-        var tr = _tracks[index];
-        Zdt.ClickTrackValue = tr.IsStereo
+        ReadUnread();
+        // By now it can be the right side of a pair: the click is on the pair, then.
+        var tr = _tracks[index].IsStereoRightHalf ? _tracks[index - 1] : _tracks[index];
+        // (One still not read goes by the pair's link.)
+        Zdt.ClickTrackValue = tr.IsStereo || (tr.IsOddNumber && _tracks[index + 1].IsStereoRightHalf)
             ? R24ZdtFile.ClickValueForPair(tr.Number)
             : R24ZdtFile.ClickValueForMono(tr.Number);
     }
@@ -495,7 +833,7 @@ public sealed class R24Project
     /// <summary>Whether a path points straight into this project's AUDIO\ folder.</summary>
     private bool IsInsideAudioFolder(string path)
     {
-        string? dir = Path.GetDirectoryName(path);
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
         return dir != null && PathEquals(dir, Path.Combine(FolderPath, AudioDir));
     }
 
@@ -529,7 +867,8 @@ public sealed class R24Project
         string ext = Path.GetExtension(name);
         for (int n = 2; ; n++)
         {
-            string cand = $"{stem}_{n}{ext}";
+            string suffix = $"_{n}";
+            string cand = stem[..Math.Min(stem.Length, MaxWavNameLength - suffix.Length)] + suffix + ext;
             if (!Taken(cand)) { reserved?.Add(cand); return cand; }
         }
     }
@@ -600,6 +939,7 @@ public sealed class R24Project
     public R24BulkImportPlan PlanBulkImport(IEnumerable<string> paths, int? clickTrackIndex = null)
     {
         var plan = new R24BulkImportPlan();
+        ReadUnread();
 
         // A dropped folder means "the WAVs in it". Deliberately NOT recursive: dropping a parent
         // folder would otherwise hoover up every WAV in the tree, which is never what was meant.
@@ -620,6 +960,8 @@ public sealed class R24Project
             if (wavs.Length == 0) plan.Skipped.Add(label + "（直下にWAVがありません／サブフォルダ内は対象外）");
         }
 
+        plan.Files.AddRange(expanded);
+
         // Drop order isn't the order shown in Explorer (it's selection order), so sort for a
         // predictable, repeatable assignment.
         static bool IsWav(string p) => string.Equals(Path.GetExtension(p), ".wav", StringComparison.OrdinalIgnoreCase) && !IsAppleDouble(p);
@@ -637,15 +979,19 @@ public sealed class R24Project
 
         // Read every header up front so validation is all-or-nothing.
         var infos = new List<(string Path, WavInfo Info)>();
+        var seen = new Dictionary<string, FileMark?>();
         foreach (var f in files)
         {
             try
             {
+                seen[f] = FileMark.Stamp(f);
                 var info = R24Wav.ReadInfo(f);
                 if (info.Channels is not (1 or 2))
                     plan.Errors.Add($"{Path.GetFileName(f)}: 1ch(モノ) または 2ch(ステレオ) が必要です（{info.Channels}ch）。");
                 else if (info.BitsPerSample is not (16 or 24))
                     plan.Errors.Add($"{Path.GetFileName(f)}: 対応していないビット長です（{info.BitsPerSample}bit）。");
+                else if (info.SampleRate is not (44100 or 48000))
+                    plan.Errors.Add($"{Path.GetFileName(f)}: 対応していないサンプルレートです（{Khz(info.SampleRate)}）。");
                 else if (info.FrameCount == 0)
                     plan.Errors.Add($"{Path.GetFileName(f)}: 音声データがありません。");
                 else
@@ -734,6 +1080,11 @@ public sealed class R24Project
 
             if (slot < 0)
             {
+                // A mono click on its usual track may have broken up the last free pair: rather put it on a
+                // track whose partner is taken already.
+                if (stereo && clickTrackIndex == null && click.Path != null && click.Info.Channels == 1 &&
+                    FreeSlotsFor(false).Except(FreeSlotsFor(true).SelectMany(i => new[] { i, i + 1 })).ToList() is { Count: > 0 } lone)
+                    return PlanBulkImport(paths, lone[^1]);
                 plan.Errors.Add(stereo
                     ? $"{Path.GetFileName(path)}: 割り当て可能なステレオ枠（空きの奇数トラックと隣の偶数トラック）がありません。"
                     : $"{Path.GetFileName(path)}: 割り当て可能な空きトラックがありません。");
@@ -745,7 +1096,7 @@ public sealed class R24Project
             string wanted = IsValidWavFileName(Path.GetFileName(path))
                 ? Path.GetFileName(path)
                 : SuggestWavFileName(Path.GetFileName(path), $"TRACK{slot + 1:D2}");
-            plan.Items.Add(new R24BulkImportItem(path, slot, ResolveImportName(slot, path, wanted, reserved), info, isClick));
+            plan.Items.Add(new R24BulkImportItem(path, slot, ResolveImportName(slot, path, wanted, reserved), info, isClick) { Seen = seen[path] });
         }
 
         plan.Items.Sort((a, b) => a.TrackIndex.CompareTo(b.TrackIndex));
@@ -761,9 +1112,10 @@ public sealed class R24Project
             // Already in AUDIO\ and not needing a new name: use the file where it is, as ImportTrack does.
             if (IsInsideAudioFolder(item.SourcePath) && !item.Renamed)
             {
-                PointAt(tr, item.SourcePath, item.Info);
+                PointAt(tr, item.SourcePath, item.Info, item.Seen);
                 continue;
             }
+            tr.Forget();
             tr.ImportSource = item.SourcePath;
             tr.ImportTargetName = item.TargetName;
             tr.Info = item.Info;
@@ -779,6 +1131,7 @@ public sealed class R24Project
     /// </summary>
     public bool CanDeleteFile(int index)
     {
+        ReadUnread(); // whether the right side of a pair has the WAV as well, or is another user of it
         var tr = _tracks[index];
         return tr.ImportSource == null && tr.ExistingPath != null && TrackUsingFile(TargetNameOf(tr), index) == null;
     }
@@ -792,11 +1145,29 @@ public sealed class R24Project
     public void RemoveTrack(int index, bool deleteFile = false)
     {
         var tr = _tracks[index];
+        ReadUnread();
         RequireEditable(index);
         if (deleteFile)
         {
-            if (CanDeleteFile(index)) _pendingDeletes.Add(TargetNameOf(tr));
+            var doomed = CanDeleteFile(index) ? FileMark.TryOf(tr.ExistingPath!) : null; // before it is compared
+            if (CanDeleteFile(index) && File.Exists(tr.ExistingPath) && !IsAsSeen(tr.ExistingPath!))
+            {
+                NoteSeen(tr.ExistingPath!);
+                try
+                {
+                    // Mono or stereo decides the slots taken; that does not change behind the user's back.
+                    var now = R24Wav.ReadInfo(tr.ExistingPath!);
+                    if (now.Channels == tr.Info?.Channels && CheckFormat(index, now) == null) tr.Info = now;
+                }
+                catch { /* shown as before */ }
+                throw new InvalidOperationException(
+                    $"トラック{tr.Number}の {TargetNameOf(tr)} は、割り当てたあとで、ほかのソフトなどによって書き換えられています。まだ解除も削除もしていません。\n\n" +
+                    "中身を確かめて、いまのファイルを消してよければ、もう一度削除してください。");
+            }
+            if (CanDeleteFile(index)) _pendingDeletes[TargetNameOf(tr)] = doomed;
         }
+        if (IsPairBack(index)) TakeRightSide(index);
+        tr.Forget();
         tr.ImportSource = null;
         tr.ImportTargetName = null;
         tr.ExistingPath = null;
@@ -804,6 +1175,14 @@ public sealed class R24Project
         tr.RecordedName = "";
         HasPendingFileChanges = true;
         RecomputeStereoHalves();
+    }
+
+    /// <summary>Whether a missing WAV that both sides of a pair have on record is back by now, and is a stereo one.</summary>
+    private bool IsPairBack(int index)
+    {
+        if (!_tracks[index].IsMissing || !IsOnRightToo(index)) return false;
+        try { return R24Wav.ReadInfo(Path.Combine(FolderPath, AudioDir, _tracks[index].RecordedName)).Channels == 2; }
+        catch { return false; } // still missing, or not to be read: each side for itself
     }
 
     /// <summary>
@@ -822,6 +1201,7 @@ public sealed class R24Project
         // A LOOP track may be moved: the device does it, and the loop flag + tick length travel with
         // the audio (SwapPhraseRecords), so nothing is left describing the wrong WAV.
         if (a == b) return null;
+        ReadUnread();
         var ta = _tracks[a];
         var tb = _tracks[b];
         if (ta.IsStereoRightHalf || tb.IsStereoRightHalf)
@@ -829,10 +1209,12 @@ public sealed class R24Project
         if (!ta.Present && !tb.Present) return null;
         if (ta.IsMissing || tb.IsMissing)
             return $"トラック{(ta.IsMissing ? ta : tb).Number}に割り当てられた WAV が AUDIO フォルダにありません。先に解除するか、WAV を戻して開き直してください。";
+        if ((IsGone(ta) ? ta : IsGone(tb) ? tb : null) is { } gone)
+            return $"トラック{gone.Number}の {TargetNameOf(gone)} が、移動または削除されています。WAV を AUDIO フォルダに戻すか、先に解除してください。";
         // Mono or stereo is unknown for a WAV whose header could not be read, so neither the type
         // check below nor the stereo link that follows a move can be got right for it.
         if ((ta.Present && ta.Info == null) || (tb.Present && tb.Info == null))
-            return "WAV のヘッダを読めなかったトラックは入れ替えできません（ほかのアプリで開いていないか確かめて、プロジェクトを開き直してください）。";
+            return "WAV のヘッダを読めなかったトラックは入れ替えできません（ほかのアプリで開いていないか、右側の空いていない場所にステレオの WAV が置かれていないか確かめて、プロジェクトを開き直してください）。";
 
         if (ta.Present && tb.Present)
         {
@@ -858,6 +1240,9 @@ public sealed class R24Project
         return null;
     }
 
+    /// <summary>Whether the WAV on a track has been taken away since we read it.</summary>
+    private static bool IsGone(R24Track t) => t.ImportSource == null && t.ExistingPath != null && !File.Exists(t.ExistingPath);
+
     public void SwapTracks(int a, int b)
     {
         if (a == b) return;
@@ -881,15 +1266,6 @@ public sealed class R24Project
             if (ci >= 0 && _tracks[ci].Present) clickSlot = ci;
         }
 
-        (ta.ExistingPath, tb.ExistingPath) = (tb.ExistingPath, ta.ExistingPath);
-        (ta.ImportSource, tb.ImportSource) = (tb.ImportSource, ta.ImportSource);
-        // ImportTargetName has to travel with ImportSource: it holds the collision-resolved name the
-        // file will be written as, and leaving it behind would save the import under its raw name —
-        // exactly the case that used to overwrite another slot's take.
-        (ta.ImportTargetName, tb.ImportTargetName) = (tb.ImportTargetName, ta.ImportTargetName);
-        (ta.Info, tb.Info) = (tb.Info, ta.Info);
-        (ta.RecordedName, tb.RecordedName) = (tb.RecordedName, ta.RecordedName);
-
         // Every per-track setting travels WITH the audio — the operation is "swap these two tracks",
         // not "swap the files under two mixer strips". Matched against the device on 06ALONE0 ->
         // 06ALONEY -> 06ALONEZ, which moved fader, pan, the 0x240 channel block, the mute bit and the
@@ -900,6 +1276,8 @@ public sealed class R24Project
         int span = stereoMoved ? 2 : 1;
         for (int k = 0; k < span; k++)
         {
+            // The right side of a pair can have a WAV of its own on record: that goes along as well.
+            SwapAssignments(_tracks[a + k], _tracks[b + k]);
             Zdt.SwapPhraseRecords(a + k, b + k);
             Zdt.SwapMixerSettings(a + k, b + k);
             Zdt.SwapChannelBlocks(a + k, b + k);
@@ -924,7 +1302,7 @@ public sealed class R24Project
         if (ta.Present) Zdt.SetStereoLinkForTrack(a, ta.IsStereo);
         if (tb.Present) Zdt.SetStereoLinkForTrack(b, tb.IsStereo);
 
-        // Click assignment follows the track it was on (a↔b). This is the ONE place we knowingly
+        // Click assignment follows the track it was on (a↔b). This (and AssignTake) is where we knowingly
         // differ from the device: hardware leaves 0x26FC pointing at the SLOT (06ALONE0 -> 06ALONEY
         // kept it on 5/6 even after the click WAV moved to 3/4), which under the occupation model
         // means whatever lands on 5/6 becomes the click source. Decided with the user 2026-07-31 to
@@ -935,6 +1313,9 @@ public sealed class R24Project
             var moved = _tracks[clickSlot == a ? b : a];
             if (moved.Present) PointClickAt(moved.Index);
         }
+        else
+            foreach (var t in new[] { ta, tb })
+                if (t.Present) SettleClick(t.Index); // the click was on an empty slot, filled by this
     }
 
     // ---- WAV filenames -----------------------------------------------------
@@ -962,6 +1343,8 @@ public sealed class R24Project
     public static string? ValidateWavFileName(string? fileName)
     {
         if (string.IsNullOrEmpty(fileName)) return "ファイル名が空です。";
+        // First of all: what looks at the name below sees only the part after the last of these.
+        if (fileName.IndexOfAny(['\\', '/', ':']) is >= 0 and var at) return $"R24 で使用できない文字が含まれています: '{fileName[at]}'";
         string stem = Path.GetFileNameWithoutExtension(fileName);
         if (stem.Length == 0) return "ファイル名が空です。";
         if (stem.Length > MaxWavNameLength)
@@ -972,6 +1355,9 @@ public sealed class R24Project
         // verbatim and is fine, so a space inside the stem stays legal.
         if (fileName.Length != fileName.TrimEnd(' ', '.').Length)
             return "末尾にスペースや「.」は使えません（Windowsがファイル名から削除してしまうため）。";
+        // Any other could be one of the project's own files (PRJINFO.TXT), and is on no take list.
+        if (!Path.GetExtension(fileName).Equals(".wav", StringComparison.OrdinalIgnoreCase))
+            return "拡張子が .wav ではありません。";
         foreach (char c in stem)
             if (ValidWavNameChars.IndexOf(c) < 0)
                 return $"R24 で使用できない文字が含まれています: '{c}'\n" +
@@ -1016,7 +1402,7 @@ public sealed class R24Project
         // Trailing spaces and dots come off: Windows would drop them anyway, leaving the name we
         // recorded and the file we wrote out of step.
         string ext = Path.GetExtension(fileName).TrimEnd(' ', '.');
-        return cleaned + (ext.Length <= 1 ? ".wav" : ext);
+        return cleaned + (ext.Equals(".wav", StringComparison.OrdinalIgnoreCase) ? ext : ".wav");
     }
 
     /// <summary>Characters R24 accepts in a project folder name: A-Z / 0-9 / underscore (max 8).</summary>
@@ -1032,6 +1418,20 @@ public sealed class R24Project
             if (!(c is (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_'))
                 return $"使用できない文字です: '{c}'（A–Z・0–9・_ のみ）";
         return null;
+    }
+
+    private static void SwapAssignments(R24Track ta, R24Track tb)
+    {
+        (ta.ExistingPath, tb.ExistingPath) = (tb.ExistingPath, ta.ExistingPath);
+        (ta.ImportSource, tb.ImportSource) = (tb.ImportSource, ta.ImportSource);
+        // ImportTargetName has to travel with ImportSource: it holds the collision-resolved name the
+        // file will be written as, and leaving it behind would save the import under its raw name —
+        // exactly the case that used to overwrite another slot's take.
+        (ta.ImportTargetName, tb.ImportTargetName) = (tb.ImportTargetName, ta.ImportTargetName);
+        (ta.Info, tb.Info) = (tb.Info, ta.Info);
+        (ta.RecordedName, tb.RecordedName) = (tb.RecordedName, ta.RecordedName);
+        (ta.ReadLate, ta.Exchanged, ta.Was, tb.ReadLate, tb.Exchanged, tb.Was) = (tb.ReadLate, tb.Exchanged, tb.Was, ta.ReadLate, ta.Exchanged, ta.Was);
+        (ta.NamedTwice, tb.NamedTwice) = (tb.NamedTwice, ta.NamedTwice);
     }
 
     /// <summary>Mark even slots that are the right half of a preceding odd stereo pair.</summary>
@@ -1057,14 +1457,240 @@ public sealed class R24Project
 
     // ---- Save --------------------------------------------------------------
 
+    /// <summary>
+    /// Write the project into <see cref="FolderPath"/>: WAVs and take history, then PRJDATA.ZDT, then the
+    /// deletions. When anything up to PRJDATA.ZDT fails, the folder and the queued changes go back to how
+    /// they were.
+    /// </summary>
     public R24SaveReport Save(IProgress<R24SaveProgress>? progress = null)
     {
         RequireUnchangedOnDisk();
-        RefreshImportSources();
-        RefreshImportNames();
-
+        if (!IsSaved && File.Exists(Path.Combine(FolderPath, AudioDir, PrjInfoName)))
+            throw new InvalidOperationException(
+                $"保存先に、ほかのプロジェクトの一部（{AudioDir}\\{PrjInfoName}）が残っています。何も変更していません。\n{FolderPath}\n\n" +
+                "別の名前にするか、残っているフォルダを移動してください。");
+        bool made = !Directory.Exists(FolderPath), done = false;
         Directory.CreateDirectory(FolderPath);
+        try
+        {
+            using var _ = LockFolder();
+            var report = SaveUnlocked(progress);
+            done = true;
+            return report;
+        }
+        finally
+        {
+            if (made && !done) DropFolder(FolderPath);
+        }
+    }
+
+    /// <summary>Remove a folder we made, if nothing is in it.</summary>
+    private static void DropFolder(string folder)
+    {
+        try { Directory.Delete(folder); } catch { /* not empty, or the card is gone */ }
+    }
+
+    private R24SaveReport SaveUnlocked(IProgress<R24SaveProgress>? progress)
+    {
+        RequireUnchangedOnDisk();
+        var restore = RememberTracks();
+        R24SaveReport report;
+        try { report = Write(progress); }
+        catch (Exception ex)
+        {
+            restore();
+            if (RollBack() is { Count: > 0 } left)
+                throw new InvalidOperationException(ex.Message + $"\n\n保存しようとしていた音声は、{AudioDir} フォルダに次の名前で残しました。どのトラックでも使わなければ、エクスプローラーで削除してください。\n" +
+                    string.Join("\n", left), ex);
+            throw;
+        }
+        Finish(report, progress);
+        return report;
+    }
+
+    /// <summary>Everything a save changes in the queue before PRJDATA.ZDT is written, as an action that puts it back.</summary>
+    private Action RememberTracks()
+    {
+        var before = _tracks.Select(t => (t.ExistingPath, t.ImportSource, t.ImportTargetName, t.Info, t.RecordedName, t.ReadLate, t.Exchanged, t.Was, t.NamedTwice)).ToArray();
+        var zdt = Zdt.ToBytes();
+        var swaps = _pendingHstSwaps.ToList();
+        var seen = _seen.ToList();
+        return () =>
+        {
+            _seen.Clear();
+            foreach (var (name, mark) in seen) _seen[name] = mark;
+            for (int i = 0; i < _tracks.Length; i++)
+                (_tracks[i].ExistingPath, _tracks[i].ImportSource, _tracks[i].ImportTargetName, _tracks[i].Info,
+                    _tracks[i].RecordedName, _tracks[i].ReadLate, _tracks[i].Exchanged, _tracks[i].Was, _tracks[i].NamedTwice) = before[i];
+            Zdt.Restore(zdt);
+            _pendingHstSwaps.Clear();
+            _pendingHstSwaps.AddRange(swaps);
+            RecomputeStereoHalves();
+        };
+    }
+
+    /// <summary>
+    /// What a running save has written into the project's folder: files it added, and the history files it
+    /// changed, with their former contents (null = there was none). Each with what we made of it, to tell it
+    /// from a file something else has written there since. Empty again once PRJDATA.ZDT is written, or
+    /// everything has been taken back.
+    /// </summary>
+    private readonly Dictionary<string, FileMark> _added = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (byte[]? Before, byte[]? Made)> _hstBefore = new(StringComparer.OrdinalIgnoreCase);
+    private bool _madeAudioDir;
+
+    /// <summary>Note a file before it takes its real name.</summary>
+    private void Adding(string dest, string tmp) =>
+        _added[dest] = FileMark.Of(tmp) ?? throw new FileNotFoundException($"ファイルが見つかりません: {tmp}");
+
+    /// <summary>During a save-as: what of these a failed save has left in the folder copied from.</summary>
+    private List<KeyValuePair<string, FileMark>> _carryWavs = [];
+    private List<KeyValuePair<string, (byte[]? Before, byte[]? Made)>> _carryHst = [];
+
+    /// <summary>
+    /// Do what a failed save could not take back itself (card taken out), before anything else is done with
+    /// the folder. Not when the device has written to it since: its takes may be in those files now.
+    /// </summary>
+    private void FinishRollBack()
+    {
+        if (_added.Count == 0 && _hstBefore.Count == 0) return;
+        if (_zdtOnDisk == null) RequireZdtUnchanged(); // a project of someone else's there: leave it alone
+        if (ChangedOnDisk(FolderPath, _zdtOnDisk))
+            throw new InvalidOperationException(
+                $"保存が途中で失敗したあとで、本体などによって {ZdtName} が書き換えられています。\n{FolderPath}\n\n" +
+                "プロジェクトを開き直してください。");
+        using var _ = Directory.Exists(FolderPath) ? LockFolder() : null;
+        RollBack();
+    }
+
+    /// <summary>
+    /// Call before letting go of a project without saving it: takes back what a failed save left behind.
+    /// Returns a message for the user when it cannot, else null. The project must not be used afterwards.
+    /// </summary>
+    public string? Discard()
+    {
+        if (_added.Count == 0 && _hstBefore.Count == 0) return null;
+        string why;
+        try
+        {
+            if (!IsAnotherProject())
+            {
+                FinishRollBack();
+                return null;
+            }
+            why = "同じ場所に、別のプロジェクトがあるようです（SDカードの差し替えなど）。そちらは、そのままで問題ありません。";
+        }
+        catch (InvalidOperationException) { why = $"そのあとで、本体などによって {ZdtName} が書き換えられています。"; }
+        catch (Exception ex) { why = (ex.InnerException ?? ex).Message; }
+
+        return "変更を破棄しましたが、途中で失敗した保存を元に戻せませんでした。\n" + LeftBehind() + $"\n\n{why}";
+    }
+
+    /// <summary>What a failed save that could not be taken back has left in the folder, for the user to read.</summary>
+    private string LeftBehind()
+    {
+        var left = _added.Keys.Where(IsInsideAudioFolder).Select(w => $"{AudioDir}\\{Path.GetFileName(w)}（保存で追加した音声。ほかのソフトが書き換えている可能性もあるので、中身を確かめて、不要なら削除できます）")
+            .Concat(_hstBefore.Keys.Select(h => $"{Path.GetFileName(h)}（テイクの履歴。保存前と順番などが違うことがあります）"));
+        return $"{FolderPath}\n\n" +
+            "トラックの割り当てと元の音声は変わっていませんが、次のファイルが残っているか、変わったままです。\n" +
+            string.Join("\n", left);
+    }
+
+    /// <summary>
+    /// Take back what a failed save did. What it cannot do now stays queued for the next attempt; what
+    /// something else has written in the meantime is left alone.
+    /// </summary>
+    /// <returns>
+    /// Names of WAVs of ours left in AUDIO\ instead of deleted: something else has written PRJDATA.ZDT during
+    /// the save, and may count on them.
+    /// </returns>
+    private List<string> RollBack()
+    {
+        var left = new List<string>();
+        try
+        {
+            if (_hstBefore.Count + _added.Count == 0) return left;
+            if (!Directory.Exists(FolderPath)) throw new DirectoryNotFoundException($"フォルダが見つかりません: {FolderPath}");
+            string zdt = Path.Combine(FolderPath, ZdtName);
+            bool foreign = _zdtOnDisk == null ? File.Exists(zdt) : ChangedOnDisk(FolderPath, _zdtOnDisk);
+            R24ZdtFile? theirs = null;
+            if (foreign) try { theirs = R24ZdtFile.Load(zdt); } catch (InvalidDataException) { }
+
+            // The WAVs first: on a full card that makes the room the history needs.
+            foreach (var (file, made) in _added.ToList())
+            {
+                // One the user has assigned to a track since is a take like any other now.
+                // (With an import queued, what is on the track until then does not count: it can have had the same name.)
+                bool inUse = _tracks.Any(t => (t.ImportSource ?? t.ExistingPath) is { } path && PathEquals(path, file));
+                if (!inUse && FileMark.Ours(FileMark.Of(file), made))
+                {
+                    if (!foreign) File.Delete(file);
+                    else if (IsInsideAudioFolder(file)) left.Add(Path.GetFileName(file));
+                }
+                _added.Remove(file);
+            }
+            foreach (var (path, (before, made)) in _hstBefore.ToList())
+            {
+                if (IsHst(path, made) && !(foreign && GoesWith(theirs, path, before, made))) WriteHst(path, before);
+                _hstBefore.Remove(path);
+            }
+            if (_madeAudioDir) DropFolder(Path.Combine(FolderPath, AudioDir));
+            _madeAudioDir = false;
+            return left;
+        }
+        catch (Exception ex)
+        {
+            throw new IOException($"途中で失敗した保存を、元に戻せていません。\n{FolderPath}\n\n" +
+                "SDカードを抜いた場合は、挿し直してからもう一度保存してください。元に戻してから保存します。\n\n" + ex.Message, ex);
+        }
+    }
+
+    /// <summary>
+    /// Whether a history file as we made it, and not as it was before, is that of the take the PRJDATA.ZDT now
+    /// on disk has on the track. One we cannot read: maybe.
+    /// </summary>
+    private static bool GoesWith(R24ZdtFile? zdt, string hst, byte[]? before, byte[]? made)
+    {
+        if (zdt == null) return true;
+        string digits = Path.GetFileNameWithoutExtension(hst)[^2..];
+        if (!int.TryParse(digits, out int number) || number is < 1 or > R24ZdtFile.TrackCount) return true;
+        static string Newest(byte[]? list) => list == null ? "" : Sjis.GetString(list).Split("\r\n")[0];
+        string name = zdt.GetTrackFileName(number - 1);
+        bool Is(string other) => string.Equals(name, other, StringComparison.OrdinalIgnoreCase);
+        return Is(Newest(made)) && !Is(Newest(before));
+    }
+
+    /// <summary>
+    /// The project's rate flag follows the WAVs when some were added to tracks that did not go with it. Nothing
+    /// was added, or they do not agree: it stays as it came.
+    /// </summary>
+    private void SettleRate()
+    {
+        if (!_tracks.Any(t => t.ImportSource != null || (t.ExistingPath != null && _chosen.Contains(Path.GetFileName(t.ExistingPath))))) return;
+        var rates = _tracks.Where(t => t.Present && t.Info != null).Select(t => t.Info!.SampleRate).Distinct().ToList();
+        if (rates is [44100 or 48000] && rates[0] != Zdt.SampleRateHz) Zdt.SampleRate = R24ZdtFile.SampleRateFlag(rates[0]);
+    }
+
+    /// <summary>The part of a save that can be taken back: the WAVs and take history, then PRJDATA.ZDT.</summary>
+    private R24SaveReport Write(IProgress<R24SaveProgress>? progress)
+    {
+        RefreshImportSources();
+        if (ReadUnread(saving: true) is { } misfit) throw new InvalidOperationException(misfit + "何も保存していません。");
+        foreach (var t in _tracks.Where(t => t.ReadLate && t.Info != null))
+        {
+            // As on assigning it. It does not matter when it was read: listing takes does that too.
+            if (t.Exchanged) SettleLink(t.Index);
+            else if (Zdt.ClickModeIsActive && (Zdt.ClickTrackIndex == t.Index || (t.IsStereo && Zdt.ClickTrackIndex == t.Index + 1))) PointClickAt(t.Index);
+        }
+        // Only a part of such a WAV arrives where it is imported, so it is not deleted.
+        foreach (var t in _tracks.Where(t => t.ImportSource != null && t.Info?.Uncounted == true && IsInsideAudioFolder(t.ImportSource)))
+            if (_pendingDeletes.ContainsKey(Path.GetFileName(t.ImportSource!))) _pendingDeletes[Path.GetFileName(t.ImportSource!)] = null;
+        RefreshExistingTracks();
+        RefreshImportNames();
+        SettleRate();
+
         string audio = Path.Combine(FolderPath, AudioDir);
+        _madeAudioDir |= !Directory.Exists(audio);
         Directory.CreateDirectory(audio);
         var report = new R24SaveReport();
 
@@ -1073,36 +1699,38 @@ public sealed class R24Project
         // After a "save as" the new folder holds none of this project's take history — bring it over.
         var carry = PlanCarryOver(audio);
 
-        // Tracks are written as-is, head-aligned; we do NOT pad them to a common length (see
-        // PadTracksToCommonLength). targetFrames = 0 means "no padding" for R24Wav.WriteTrack.
-        long targetFrames = PadTracksToCommonLength
-            ? _tracks.Where(t => t.Present && t.Info != null).Select(t => t.Info!.FrameCount).DefaultIfEmpty(0).Max()
-            : 0;
-
+        // Tracks are written as-is, head-aligned, and never padded to a common length: the device tolerates
+        // differing ones, and padding would rewrite the user's WAVs at every save, takes included.
         long grandTotal = carry.TakeBytes;
         foreach (var t in _tracks)
         {
-            if (!t.Present || t.Info == null) continue;
-            grandTotal += Math.Max(t.Info.FrameCount, targetFrames) * t.Info.BytesPerFrame;
+            if (t.ImportSource != null) grandTotal += t.Info!.FrameCount * t.Info.BytesPerFrame;
+            else if (t.ExistingPath != null && !IsInsideAudioFolder(t.ExistingPath)) grandTotal += new FileInfo(t.ExistingPath).Length;
+            // else: stays as it is
         }
         long written = 0;
         void Report(string stage) =>
-            progress?.Report(new R24SaveProgress(stage, grandTotal == 0 ? 1.0 : (double)written / grandTotal));
+            progress?.Report(new R24SaveProgress(stage, grandTotal == 0 ? 1.0 : Math.Min(1.0, (double)written / grandTotal)));
         Report("準備中…");
 
         // Carry the old folder's take history and take WAVs across BEFORE the per-track loop, so
         // WriteHstFor merges onto the carried-over lists instead of starting a fresh one-line file.
         foreach (var (src, dest) in carry.History)
         {
-            File.Copy(src, dest);
+            PutHst(dest, File.ReadAllBytes(src));
             report.HistoryCopied.Add(Path.GetFileName(dest));
         }
+        // What a failed save has done to the history over there does not come along.
+        foreach (var (path, (before, made)) in _carryHst)
+            if (IsHst(path, made)) PutHst(Path.Combine(FolderPath, Path.GetFileName(path)), before);
+        var takes = new List<(string Path, FileMark? Mark)>();
         foreach (var (src, dest, _) in carry.Takes)
         {
             string takeName = Path.GetFileName(dest);
             Report($"テイクをコピー中: {takeName}");
-            R24Wav.CopyFile(src, dest, n => { written += n; Report($"テイクをコピー中: {takeName}"); });
+            R24Wav.CopyFile(src, dest, n => { written += n; Report($"テイクをコピー中: {takeName}"); }, tmp => Adding(dest, tmp));
             report.TakesCopied.Add(takeName);
+            takes.Add((dest, FileMark.TryOf(dest)));
         }
 
         // Replay any queued track swaps against the HST files, so the per-track merge below lands on
@@ -1112,12 +1740,16 @@ public sealed class R24Project
 
         foreach (var tr in _tracks)
         {
-            // The WAV is gone but nobody unassigned the slot: its record stays as it is.
-            if (tr.IsMissing) continue;
+            // The WAV is gone but nobody unassigned the slot: its record stays (or comes along, if it was moved before).
+            if (tr.IsMissing)
+            {
+                Zdt.SetTrackFileName(tr.Index, tr.RecordedName);
+                continue;
+            }
 
             if (!tr.Present)
             {
-                Zdt.SetTrackFileName(tr.Index, "");
+                Zdt.SetTrackFileName(tr.Index, !tr.IsOddNumber && _tracks[tr.Index - 1] is { NamedTwice: true } left ? left.RecordedName : "");
                 // HST files are kept: the device never deletes a slot's take-history on unassign
                 // (e.g. PRJ002 keeps HST_03..06 for tracks whose PRJDATA records are empty).
                 continue;
@@ -1139,29 +1771,48 @@ public sealed class R24Project
             if (isNewImport)
             {
                 Report($"書き込み中: {fileName}");
-                R24Wav.WriteTrack(tr.ImportSource!, dest, info!, targetFrames,
+                string tmp = R24Wav.StageTrack(tr.ImportSource!, dest, info!,
                     n => { written += n; Report($"書き込み中: {fileName}"); });
+                try
+                {
+                    while (true)
+                        try
+                        {
+                            Adding(dest, tmp);
+                            File.Move(tmp, dest);
+                            break;
+                        }
+                        catch (IOException) when (File.Exists(tmp) && File.Exists(dest))
+                        {
+                            // Another file has taken the name since we chose it (see RefreshImportNames).
+                            _added.Remove(dest);
+                            fileName = ResolveImportName(tr.Index, tmp, fileName);
+                            dest = Path.Combine(audio, fileName);
+                        }
+                }
+                catch
+                {
+                    WorkFile.Drop(tmp);
+                    throw;
+                }
                 report.Imported.Add(fileName);
                 tr.ImportSource = null;
                 tr.ImportTargetName = null;
                 tr.ExistingPath = dest;
                 tr.Info = R24Wav.ReadInfo(dest);
-            }
-            else if (tr.ExistingPath != null && info != null && info.FrameCount < targetFrames)
-            {
-                Report($"調整中: {fileName}");
-                R24Wav.WriteTrack(tr.ExistingPath, dest, info, targetFrames,
-                    n => { written += n; Report($"調整中: {fileName}"); });
-                report.Repadded.Add(fileName);
-                tr.ExistingPath = dest;
-                tr.Info = R24Wav.ReadInfo(dest);
+                NoteSeen(dest, ours: true);
             }
             else if (tr.ExistingPath != null && !atDest)
             {
-                Report($"コピー中: {fileName}");
-                R24Wav.CopyFile(tr.ExistingPath, dest,
-                    n => { written += n; Report($"コピー中: {fileName}"); });
-                report.Copied.Add(fileName);
+                // PRJDATA can have one WAV on several tracks (we never do that ourselves): one copy does for all.
+                if (!report.Copied.Contains(fileName, StringComparer.OrdinalIgnoreCase))
+                {
+                    Report($"コピー中: {fileName}");
+                    R24Wav.CopyFile(tr.ExistingPath, dest,
+                        n => { written += n; Report($"コピー中: {fileName}"); }, tmp => Adding(dest, tmp));
+                    report.Copied.Add(fileName);
+                    NoteSeen(dest, ours: true);
+                }
                 tr.ExistingPath = dest;
             }
 
@@ -1173,30 +1824,111 @@ public sealed class R24Project
         }
 
         Report("PRJDATA.ZDT を書き込み中…");
-        _zdtOnDisk = Zdt.Save(Path.Combine(FolderPath, ZdtName));
+        RefreshExistingTracks(report.Imported.Concat(report.Copied)); // once more: writing the tracks can take minutes
+        if (takes.FirstOrDefault(t => !FileMark.Still(t.Path, t.Mark)).Path is { } lost)
+            throw new IOException($"保存している間に、コピーしたテイクがほかのソフトで変更または削除されました。もう一度保存してください。\n{lost}");
+        RequireZdtUnchanged();
+        _zdtOnDisk = Zdt.Save(Path.Combine(FolderPath, ZdtName), overwrite: IsSaved);
+        _born = Born(FolderPath);
+        _added.Clear();
+        _hstBefore.Clear();
+        _madeAudioDir = false;
+        _chosen.Clear();
+        foreach (var t in _tracks) (t.ReadLate, t.Exchanged) = (false, false);
+        foreach (var name in _seen.Keys.Where(n => !_tracks.Any(t => t.ExistingPath != null && Path.GetFileName(t.ExistingPath).Equals(n, StringComparison.OrdinalIgnoreCase))).ToList())
+            _seen.Remove(name);
         report.Zdt = true;
+        report.Missing.AddRange(_tracks.Where(t => t.IsMissing).Select(t => t.RecordedName));
+        RecomputeStereoHalves();
+        return report;
+    }
 
-        WritePrjInfo(audio);
-        report.PrjInfo = true;
+    /// <summary>
+    /// What comes after PRJDATA.ZDT: PRJINFO.TXT and the deletions. The project is saved by then, so a failure
+    /// here is no failed save, but something left for the next one.
+    /// </summary>
+    private void Finish(R24SaveReport report, IProgress<R24SaveProgress>? progress)
+    {
+        string audio = Path.Combine(FolderPath, AudioDir);
+        try
+        {
+            WritePrjInfo(audio);
+            report.PrjInfo = true;
+        }
+        catch (Exception ex) { report.Unfinished.Add($"{PrjInfoName}（トラックの一覧）の更新（{ex.Message}）"); }
+
+        // A deleted WAV's audio can live on in one this save has written (or the one before, if it could not delete
+        // everything), so that has to be there still, unless it is to be deleted as well.
+        // (One noted before under the same name was gone, or we would not have written there: that one counts.)
+        foreach (string name in report.Imported.Concat(report.Copied)) _written.TryAdd(name, _seen.GetValueOrDefault(name));
+        var needed = _written.Where(w => !_pendingDeletes.ContainsKey(w.Key)).ToList();
 
         // Deletions the user asked for along with an unassign (housekeeping). They come last: until here
         // the file may still have been the source of an import, and nothing is lost if a step above fails.
-        foreach (string del in _pendingDeletes.ToList())
+        foreach (var (del, mark) in _pendingDeletes.ToList())
         {
             string victim = Path.Combine(audio, del);
-            if (File.Exists(victim) && TrackUsingFile(del) == null)
+            if (TrackUsingFile(del) == null)
             {
-                Report($"削除中: {del}");
-                File.Delete(victim);
-                RemoveFromHstLists(del);
-                report.Deleted.Add(del);
+                try
+                {
+                    progress?.Report(new R24SaveProgress($"削除中: {del}", 1.0));
+                    bool there = File.Exists(victim); // a save-as does not bring it along
+                    // Looked at for each one anew: deleting the others takes time as well.
+                    bool written = needed.All(w => FileMark.Still(Path.Combine(audio, w.Key), w.Value));
+                    if (!DeleteIfStill(victim, written ? mark : null)) report.Kept.Add(victim);
+                    else
+                    {
+                        if (there) report.Deleted.Add(del);
+                        _deletedNames.Add(del);
+                        _written.Remove(del);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    report.Unfinished.Add($"{del} の削除（{ex.Message}）");
+                    continue; // still to be deleted
+                }
             }
             _pendingDeletes.Remove(del);
         }
+        if (_pendingDeletes.Count == 0) _written.Clear();
+        foreach (var name in _deletedNames.ToList())
+            try
+            {
+                if (!File.Exists(Path.Combine(audio, name))) RemoveFromHstLists(name);
+                _deletedNames.Remove(name);
+            }
+            catch (Exception ex) { report.Unfinished.Add($"テイクの履歴から、削除済みの {name} を消すこと（{ex.Message}）"); }
 
-        HasPendingFileChanges = false;
+        HasPendingFileChanges = report.Unfinished.Count > 0;
         progress?.Report(new R24SaveProgress("完了", 1.0));
-        return report;
+    }
+
+    /// <summary>
+    /// Delete a WAV if it is still the one the user gave up, or gone already (a save-as does not bring it
+    /// along). It gets a name of its own first: nobody else writes to that, so what is checked is what is
+    /// deleted. Anything else gets its name back.
+    /// </summary>
+    private static bool DeleteIfStill(string path, FileMark? mark)
+    {
+        if (!File.Exists(path)) return true;
+        string aside = path + ".removed";
+        for (int n = 2; File.Exists(aside); n++) aside = path + ".removed" + n;
+        File.Move(path, aside);
+        try
+        {
+            bool still = FileMark.Surely(FileMark.Of(aside), mark);
+            if (still) File.Delete(aside);
+            else File.Move(aside, path);
+            return still;
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(aside)) File.Move(aside, path); }
+            catch { throw new IOException($"{Path.GetFileName(aside)} という名前で残っています。{ex.Message}", ex); }
+            throw;
+        }
     }
 
     /// <summary>The device's default (unity) fader value.</summary>
@@ -1211,21 +1943,50 @@ public sealed class R24Project
 
     /// <summary>
     /// After the caller renamed/moved the project folder on disk, re-point the project and every
-    /// path inside its AUDIO\ at the new location, so a later Save doesn't read from the old one.
-    /// That includes a queued import whose source is a WAV of this project.
+    /// path inside it at the new location, so a later Save doesn't read from the old one. That includes a
+    /// queued import whose source is a file of this project, in AUDIO\ or any other folder of it.
     /// </summary>
-    public void RenameFolderTo(string newFolder)
+    /// <returns>Whether the name inside PRJINFO.TXT is right too. If not, the next save writes it.</returns>
+    public bool RenameFolderTo(string newFolder)
     {
-        string newAudio = Path.Combine(newFolder, AudioDir);
-        foreach (var t in _tracks)
+        if (!IsSaved) // nothing of it was in the old folder, so no file has moved
         {
-            if (t.ExistingPath != null && IsInsideAudioFolder(t.ExistingPath))
-                t.ExistingPath = Path.Combine(newAudio, Path.GetFileName(t.ExistingPath));
-            if (t.ImportSource != null && IsInsideAudioFolder(t.ImportSource))
-                t.ImportSource = Path.Combine(newAudio, Path.GetFileName(t.ImportSource));
+            FolderPath = newFolder;
+            return true;
         }
+        string old = Path.TrimEndingDirectorySeparator(Path.GetFullPath(FolderPath)) + Path.DirectorySeparatorChar;
+        string? Moved(string? path) => path != null && Path.GetFullPath(path).StartsWith(old, StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(newFolder, Path.GetFullPath(path)[old.Length..]) : path;
+        foreach (var t in _tracks) (t.ExistingPath, t.ImportSource) = (Moved(t.ExistingPath), Moved(t.ImportSource));
         FolderPath = newFolder;
+        try
+        {
+            RenameInPrjInfo();
+            return true;
+        }
+        catch
+        {
+            HasPendingFileChanges = true;
+            return false;
+        }
     }
+
+    /// <summary>
+    /// Put the folder's name into the first line of an existing PRJINFO.TXT. Only that: the track list in it
+    /// is that of the last save, and unsaved assignments must not get into it.
+    /// </summary>
+    private void RenameInPrjInfo()
+    {
+        const string rest = "]PROJECT INFORMATION\r\n";
+        string path = Path.Combine(FolderPath, AudioDir, PrjInfoName);
+        if (!File.Exists(path)) return;
+        string text = File.ReadAllText(path, Encoding.Latin1); // byte for byte
+        int end = text.IndexOf(rest, StringComparison.Ordinal);
+        if (text.StartsWith('[') && end > 0 && end < text.IndexOf('\r'))
+            WorkFile.WriteBytes(path, Encoding.Latin1.GetBytes($"[{ProjectName}{text[end..]}"), overwrite: true);
+    }
+
+    private string ProjectName => Path.GetFileName(Path.TrimEndingDirectorySeparator(FolderPath));
 
     /// <summary>
     /// Save the project to a NEW folder ("save as"). The user's mental model is a copy under a
@@ -1237,47 +1998,74 @@ public sealed class R24Project
     /// </summary>
     public R24SaveReport SaveAs(string newFolder, IProgress<R24SaveProgress>? progress = null)
     {
-        RequireOnDisk(); // a PRJDATA changed by the device is fine here: it is not written to
-        byte[]? zdtOnDisk = _zdtOnDisk;
-        _zdtOnDisk = null; // nothing of ours in the new folder yet
-
-        // Save re-points every track at the new folder as it goes. If it fails partway, put the project
+        RequireOnDisk(forSaveAs: true); // a PRJDATA changed by the device is fine here: it is not written to
+        IDisposable? held = null;
+        if (IsSaved && Directory.Exists(FolderPath))
+            try { held = LockFolder(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // write-protected: it can still be copied
+        using var _ = held;
+        // Writing re-points every track at the new folder as it goes. If it fails partway, put the project
         // back where it was: a retry then starts from the complete original, never from a half-made copy.
         string oldFolder = FolderPath;
-        var before = _tracks.Select(t => (t.ExistingPath, t.ImportSource, t.ImportTargetName, t.Info, t.RecordedName)).ToArray();
-        var swaps = _pendingHstSwaps.ToList();
-        var deletes = _pendingDeletes.ToList();
-        bool pending = HasPendingFileChanges;
-        bool created = !Directory.Exists(newFolder);
+        byte[]? zdtOnDisk = _zdtOnDisk;
+        var restore = RememberTracks();
+        bool existed = Directory.Exists(newFolder);
 
-        if (!PathEquals(oldFolder, newFolder) && Directory.Exists(oldFolder)) _carryOverFrom = oldFolder;
         RefreshImportNames(); // against the old AUDIO\, whose WAVs all come along (see PlanCarryOver)
+        using var claim = ClaimNewFolder(newFolder);
+        // Never saved: whatever is in the old folder is not ours.
+        if (zdtOnDisk != null && Directory.Exists(oldFolder)) _carryOverFrom = oldFolder;
+        var (openWavs, openHst) = (_added.ToList(), _hstBefore.ToList()); // see RequireOnDisk
+        string? left = openWavs.Count + openHst.Count > 0 && zdtOnDisk != null
+            ? "名前を付けて保存は完了しましたが、元のプロジェクトは、途中で失敗した保存を元に戻せていません。\n" + LeftBehind() : null;
+        (_carryWavs, _carryHst) = (openWavs, openHst);
+        _added.Clear();
+        _hstBefore.Clear();
+
         FolderPath = newFolder;
-        try
-        {
-            return Save(progress);
-        }
+        _zdtOnDisk = null; // nothing of ours in the new folder yet
+        R24SaveReport report;
+        try { report = Write(progress); }
         catch
         {
+            restore();
+            // Only what we made. If something that does not know our lock has saved a project there meanwhile,
+            // that includes its take history, which gets its own contents back.
+            try { RollBack(); } catch { /* best effort: they are copies */ }
             FolderPath = oldFolder;
             _zdtOnDisk = zdtOnDisk;
-            for (int i = 0; i < _tracks.Length; i++)
-                (_tracks[i].ExistingPath, _tracks[i].ImportSource, _tracks[i].ImportTargetName, _tracks[i].Info,
-                    _tracks[i].RecordedName) = before[i];
-            _pendingHstSwaps.Clear();
-            _pendingHstSwaps.AddRange(swaps);
-            _pendingDeletes.Clear();
-            _pendingDeletes.UnionWith(deletes);
-            HasPendingFileChanges = pending;
-            // The folder holds nothing but our own partial copies, and only when we made it ourselves.
-            if (created)
-                try { Directory.Delete(newFolder, recursive: true); } catch { /* best effort */ }
+            _added.Clear();
+            _hstBefore.Clear();
+            _madeAudioDir = false;
+            foreach (var (wav, made) in openWavs) _added[wav] = made;
+            foreach (var (path, content) in openHst) _hstBefore[path] = content;
+            claim.Dispose();
+            if (!existed) DropFolder(newFolder);
             throw;
         }
         finally
         {
             _carryOverFrom = null;
+            (_carryWavs, _carryHst) = ([], []);
         }
+        Finish(report, progress);
+        report.OriginalWarning = left;
+        return report;
+    }
+
+    /// <summary>
+    /// Take a save-as folder for ourselves: it must be new or empty, and while the returned lock is held no
+    /// other window finds it so, or saves there.
+    /// </summary>
+    private static FolderLock ClaimNewFolder(string folder)
+    {
+        Exception Taken() => new InvalidOperationException($"保存先に、すでにフォルダまたはファイルがあります。別の名前にしてください。\n{folder}");
+        if (File.Exists(folder) || (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any())) throw Taken();
+        Directory.CreateDirectory(folder);
+        var claim = FolderLock.Take(folder);
+        if (Directory.EnumerateFileSystemEntries(folder).Count() == 1) return claim;
+        claim.Dispose();
+        throw Taken();
     }
 
     // ---- "Save as" carry-over (take history + the takes it names) ----------
@@ -1321,7 +2109,9 @@ public sealed class R24Project
             string src = Path.Combine(fromAudio, name);
             string dest = Path.Combine(audioDir, name);
             if (!File.Exists(src) || File.Exists(dest)) continue;
+            if (_carryWavs.Any(w => PathEquals(w.Key, src) && FileMark.Alike(FileMark.TryOf(src), w.Value))) continue; // of a failed save
             if (TargetsFile(name)) continue;                       // the save writes this one itself
+            if (_pendingDeletes.TryGetValue(name, out var doomed) && FileMark.Surely(FileMark.TryOf(src), doomed)) continue;
             plan.Takes.Add((src, dest, new FileInfo(src).Length));
         }
         return plan;
@@ -1364,36 +2154,41 @@ public sealed class R24Project
     /// Only the variant matching the moved audio's type travels: in that sample track 1 is stereo, so
     /// HST_S01 moved while the leftover mono HST_01 stayed exactly where it was.
     ///
-    /// Each swap leaves the queue once it is on disk, and one that fails is put back: a retried save must
-    /// not swap the finished ones a second time, which would undo them.
+    /// A save that fails later on puts both the files and the queue back (see <see cref="RollBack"/>), so a
+    /// retry does not swap them a second time.
     /// </summary>
     private void ApplyPendingHstSwaps()
     {
-        static void Put(string path, string? content)
+        foreach (var (a, b, stereo) in _pendingHstSwaps)
         {
-            if (content != null) File.WriteAllText(path, content, Sjis); else File.Delete(path);
-        }
-
-        while (_pendingHstSwaps.Count > 0)
-        {
-            var (a, b, stereo) = _pendingHstSwaps[0];
             string pa = Path.Combine(FolderPath, HstFileName(a, stereo));
             string pb = Path.Combine(FolderPath, HstFileName(b, stereo));
-            string? ca = File.Exists(pa) ? File.ReadAllText(pa, Sjis) : null;
-            string? cb = File.Exists(pb) ? File.ReadAllText(pb, Sjis) : null;
-            try
-            {
-                Put(pa, cb);
-                Put(pb, ca);
-            }
-            catch
-            {
-                try { Put(pa, ca); } catch { /* best effort */ }
-                try { Put(pb, cb); } catch { /* best effort */ }
-                throw;
-            }
-            _pendingHstSwaps.RemoveAt(0);
+            byte[]? ca = File.Exists(pa) ? File.ReadAllBytes(pa) : null;
+            byte[]? cb = File.Exists(pb) ? File.ReadAllBytes(pb) : null;
+            PutHst(pa, cb);
+            PutHst(pb, ca);
         }
+        _pendingHstSwaps.Clear();
+    }
+
+    /// <summary>Write (or, for null, delete) a history file during a save, noting its former contents.</summary>
+    private void PutHst(string path, byte[]? content)
+    {
+        byte[]? before = _hstBefore.TryGetValue(path, out var known) ? known.Before
+            : File.Exists(path) ? File.ReadAllBytes(path) : null;
+        WriteHst(path, content);
+        _hstBefore[path] = (before, content);
+    }
+
+    /// <summary>Whether a history file holds just this (null: is not there).</summary>
+    private static bool IsHst(string path, byte[]? content) =>
+        File.Exists(path) ? content != null && File.ReadAllBytes(path).AsSpan().SequenceEqual(content) : content == null;
+
+    /// <summary>All of the new contents or none of them; null deletes the file.</summary>
+    private static void WriteHst(string path, byte[]? content)
+    {
+        if (content == null) { File.Delete(path); return; }
+        WorkFile.WriteBytes(path, content, overwrite: true);
     }
 
     private void WriteHstFor(R24Track tr, string fileName)
@@ -1413,7 +2208,7 @@ public sealed class R24Project
         int at = lines.FindIndex(l => string.Equals(l, fileName, StringComparison.OrdinalIgnoreCase));
         if (at >= 0) (lines[0], lines[at]) = (lines[at], lines[0]);
         else lines.Insert(0, fileName);
-        File.WriteAllText(path, string.Concat(lines.Select(l => l + "\r\n")), Sjis);
+        PutHst(path, Sjis.GetBytes(string.Concat(lines.Select(l => l + "\r\n"))));
     }
 
     /// <summary>
@@ -1427,7 +2222,7 @@ public sealed class R24Project
         {
             var lines = File.ReadAllText(path, Sjis).Split("\r\n", StringSplitOptions.RemoveEmptyEntries).ToList();
             if (lines.RemoveAll(l => string.Equals(l, fileName, StringComparison.OrdinalIgnoreCase)) == 0) continue;
-            File.WriteAllText(path, string.Concat(lines.Select(l => l + "\r\n")), Sjis);
+            WriteHst(path, Sjis.GetBytes(string.Concat(lines.Select(l => l + "\r\n"))));
         }
     }
 
@@ -1496,6 +2291,7 @@ public sealed class R24Project
     /// </summary>
     public IReadOnlyList<R24Take> GetTakes(int index)
     {
+        ReadUnread();
         var tr = _tracks[index];
         if (tr.IsStereoRightHalf || tr.IsLoop) return Array.Empty<R24Take>();
 
@@ -1503,7 +2299,7 @@ public sealed class R24Project
         int? want = tr.Present ? (tr.IsStereo ? 2 : 1) : null;      // null = empty slot: both types
         // A LOOP-flagged partner can't be claimed for a stereo pair (AssignTake refuses it), so don't offer it.
         bool stereoFits = tr.IsOddNumber &&
-            (index + 1 >= _tracks.Length || tr.IsStereo || (!_tracks[index + 1].IsAssigned && !_tracks[index + 1].IsLoop));
+            !_tracks[index + 1].IsAssigned && !_tracks[index + 1].IsLoop;
         string current = TargetNameOf(tr);
 
         // Read the slot's own history files; put the variant matching the current type first.
@@ -1512,7 +2308,10 @@ public sealed class R24Project
         {
             string path = Path.Combine(FolderPath, hst);
             if (!File.Exists(path)) continue;
-            foreach (var line in File.ReadAllText(path, Sjis).Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
+            string text;
+            try { text = File.ReadAllText(path, Sjis); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; } // in use: only the order is lost
+            foreach (var line in text.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
                 if (!names.Contains(line, StringComparer.OrdinalIgnoreCase)) names.Add(line);
         }
 
@@ -1534,13 +2333,13 @@ public sealed class R24Project
             if (!IsValidWavFileName(name)) continue;                 // the R24 can't hold this name
             WavInfo info;
             try { info = R24Wav.ReadInfo(path); } catch { continue; }
-            bool isCurrent = string.Equals(name, current, StringComparison.OrdinalIgnoreCase);
+            bool isCurrent = string.Equals(name, current, StringComparison.OrdinalIgnoreCase) && !IsOtherFile(tr, name);
             if (!isCurrent && CheckFormat(index, info) != null) continue;     // AssignTake would refuse it
             if (want.HasValue && info.Channels != want.Value) continue;       // same type only
-            if (info.Channels == 2 && !stereoFits) continue;
+            if (info.Channels == 2 && !stereoFits && !isCurrent) continue;
             // A WAV another slot currently holds IS offered — the device lists it and hands it over,
             // clearing the old slot (T5_COPY). It is flagged so the UI can say so before doing it.
-            var held = isCurrent ? null : TrackUsingFile(name, index);
+            var held = isCurrent ? null : TrackHoldingFile(name, index);
             takes.Add(new R24Take(name, path, info, isCurrent) { HeldByTrack = held?.Number });
         }
         return takes;
@@ -1560,6 +2359,7 @@ public sealed class R24Project
     public void AssignTake(int index, string fileName)
     {
         var tr = _tracks[index];
+        ReadUnread();
         RequireEditable(index);
         if (ValidateWavFileName(fileName) is { } nameError)
             throw new InvalidOperationException(
@@ -1571,13 +2371,14 @@ public sealed class R24Project
         // One file per track still holds — but the device resolves a clash by MOVING the file, not by
         // refusing: picking a take that another slot holds hands it over and leaves that slot empty
         // (T5_COPY, hardware 2026-08-01). The caller is expected to have confirmed with the user.
-        var used = TrackUsingFile(fileName, index);
+        var used = TrackHoldingFile(fileName, index);
         if (used is { IsLoop: true })
             throw new InvalidOperationException(
                 $"'{fileName}' は TRACK {used.Number:D2}（LOOPトラック）で使用中のため移せません。");
 
         // Every check that can still refuse runs before the other slot is emptied — a refused
         // switch must leave the project exactly as it was.
+        var seen = FileMark.Stamp(path);
         var info = R24Wav.ReadInfo(path);
         if (CheckFormat(index, info) is { } formatError) throw new InvalidOperationException(formatError);
         if (info.Channels == 2)
@@ -1595,21 +2396,23 @@ public sealed class R24Project
             throw new InvalidOperationException($"トラック{tr.Number}は隣の奇数トラックのステレオリンクで占有されています。");
         }
 
+        // The click goes with its WAV, as in a swap.
+        bool click = used != null && IsOnClickSlot(used.Index);
         if (used != null) RemoveTrack(used.Index);
 
-        PointAt(tr, path, info);
+        PointAt(tr, path, info, seen);
         HasPendingFileChanges = true;
         RecomputeStereoHalves();
         MarkSlotAssigned(index);
+        if (click) PointClickAt(index);
     }
 
     // ---- PRJINFO.TXT (device-readable track map; device also regenerates it) ----
 
     private void WritePrjInfo(string audioDir)
     {
-        string projectName = Path.GetFileName(FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var sb = new StringBuilder();
-        sb.Append('[').Append(projectName).Append("]PROJECT INFORMATION\r\n\r\n");
+        sb.Append('[').Append(ProjectName).Append("]PROJECT INFORMATION\r\n\r\n");
         sb.Append("TRACK INFORMATION\r\n");
 
         // Pair notation follows the STEREO LINK mask (0x6C0), not whether a stereo WAV is assigned:
@@ -1629,7 +2432,7 @@ public sealed class R24Project
         }
         sb.Append('\t').Append("MASTER    ").Append("\t:").Append("\r\n");
 
-        File.WriteAllText(Path.Combine(audioDir, PrjInfoName), sb.ToString(), Sjis);
+        WorkFile.WriteBytes(Path.Combine(audioDir, PrjInfoName), Sjis.GetBytes(sb.ToString()), overwrite: true);
     }
 
     // ---- aux files (EFXDATA / SMPLSEQ / RHYTHM) ----------------------------
@@ -1657,15 +2460,14 @@ public sealed class R24Project
             string? src = _carryOverFrom == null ? null : Path.Combine(_carryOverFrom, fileName);
             if (src != null && File.Exists(src))
             {
-                File.Copy(src, dest);
+                WorkFile.Write(dest, fs => { using var from = File.OpenRead(src); from.CopyTo(fs); }, overwrite: false, tmp => Adding(dest, tmp));
                 report.AuxCopied.Add(fileName);
                 continue;
             }
 
             using var s = asm.GetManifestResourceStream(resource)
                 ?? throw new InvalidOperationException($"Embedded template '{resource}' not found.");
-            using var fs = File.Create(dest);
-            s.CopyTo(fs);
+            WorkFile.Write(dest, fs => s.CopyTo(fs), overwrite: false, tmp => Adding(dest, tmp));
             report.AuxCreated.Add(fileName);
         }
     }
@@ -1686,6 +2488,9 @@ public sealed record R24BulkImportItem(string SourcePath, int TrackIndex, string
     public int TrackNumber => TrackIndex + 1;
     public bool IsStereo => Info.Channels == 2;
 
+    /// <summary>The file as it was just before <see cref="Info"/> was read: it is shown to the user for a while.</summary>
+    internal FileMark? Seen { get; init; }
+
     /// <summary>Track label like "5" or "23/24".</summary>
     public string TrackLabel => IsStereo ? $"{TrackNumber}/{TrackNumber + 1}" : TrackNumber.ToString();
 
@@ -1702,6 +2507,9 @@ public sealed class R24BulkImportPlan
 {
     public List<R24BulkImportItem> Items { get; } = new();
     public List<string> Errors { get; } = new();
+
+    /// <summary>The dropped files, with those of dropped folders in place of the folder: to plan again for the same ones.</summary>
+    public List<string> Files { get; } = new();
 
     /// <summary>Dropped files that simply aren't WAVs — reported, but they don't block the import.</summary>
     public List<string> Skipped { get; } = new();
@@ -1746,7 +2554,6 @@ public sealed class R24InvalidWavNameException : InvalidOperationException
 public sealed class R24SaveReport
 {
     public List<string> Imported { get; } = new();
-    public List<string> Repadded { get; } = new();
     public List<string> Copied { get; } = new();
     public List<string> AuxCreated { get; } = new();
     /// <summary>Aux files carried over from the source project by a "save as" (not factory templates).</summary>
@@ -1759,6 +2566,19 @@ public sealed class R24SaveReport
     public List<string> TakesCopied { get; } = new();
 
     public List<string> Deleted { get; } = new();
+
+    /// <summary>WAVs assigned to a track but not in AUDIO\. The assignment is kept.</summary>
+    public List<string> Missing { get; } = new();
+
+    /// <summary>WAVs (full paths) due for deletion but written anew by something else in the meantime. Left in AUDIO\.</summary>
+    public List<string> Kept { get; } = new();
+
+    /// <summary>What could not be done after PRJDATA.ZDT was written, for the user to read. The next save tries again.</summary>
+    public List<string> Unfinished { get; } = new();
+
+    /// <summary>After a save-as: what is wrong with the project it was made from, for the user to read. Null if nothing.</summary>
+    public string? OriginalWarning { get; set; }
+
     public bool Zdt { get; set; }
     public bool PrjInfo { get; set; }
 
@@ -1767,12 +2587,13 @@ public sealed class R24SaveReport
         var parts = new List<string>();
         if (Imported.Count > 0) parts.Add($"取込: {Imported.Count}");
         if (Copied.Count > 0) parts.Add($"複製: {Copied.Count}");
-        if (Repadded.Count > 0) parts.Add($"調整: {Repadded.Count}");
         if (Deleted.Count > 0) parts.Add($"削除: {Deleted.Count}");
         if (TakesCopied.Count > 0) parts.Add($"テイク: {TakesCopied.Count}");
         if (HistoryCopied.Count > 0) parts.Add($"履歴: {HistoryCopied.Count}");
         if (AuxCopied.Count > 0) parts.Add($"補助引継: {AuxCopied.Count}");
         if (AuxCreated.Count > 0) parts.Add($"補助: {AuxCreated.Count}");
+        if (Missing.Count > 0) parts.Add($"WAVなし: {Missing.Count}");
+        if (Unfinished.Count > 0) parts.Add($"未完了: {Unfinished.Count}");
         if (Zdt) parts.Add("ZDT書込");
         if (PrjInfo) parts.Add("PRJINFO");
         return parts.Count == 0 ? "変更なし" : string.Join(" / ", parts);

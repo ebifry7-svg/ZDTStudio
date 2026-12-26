@@ -8,6 +8,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\*.cs" LinkBase="Shared" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Known-good empty L-12 project file, used as the base template when generating new projects. -->
     <EmbeddedResource Include="Resources\PRJDATA.empty-template.ZDT" />
   </ItemGroup>
